@@ -916,6 +916,7 @@ struct RIFEWorkbench: View {
     @State private var quality: RIFEQuality = .hd
     @State private var enhance = false
     @State private var showPrompt = false
+    @State private var showCloudImages = false
     @State private var trim = 3.0
     @State private var loop = false
     @State private var busy = false
@@ -931,7 +932,8 @@ struct RIFEWorkbench: View {
             HStack(alignment:.top,spacing:18) {
                 VStack(alignment:.leading,spacing:10) {
                     HStack {
-                        Button("AI 关键帧提示词") { showPrompt = true }
+                        Button("AI 生成关键帧") { showCloudImages = true }
+                        Button("提示词") { showPrompt = true }
                         Button("导入宫格图",action:importGrid)
                         Button("导入独立关键帧",action:importFrames)
                     }.disabled(busy)
@@ -999,6 +1001,15 @@ struct RIFEWorkbench: View {
         .onChange(of:quality) { _ in clearResult() }
         .onChange(of:enhance) { _ in clearResult() }
         .sheet(isPresented:$showPrompt) { KeyframePromptView(grid:grid) }
+        .sheet(isPresented:$showCloudImages) {
+            CloudKeyframeView(layout:grid) { data, chosenLayout in
+                clearResult()
+                grid = chosenLayout
+                source = data
+                resplit()
+                showCloudImages = false
+            }
+        }
     }
     func pickFile() -> URL? {
         let p = NSOpenPanel(); p.canChooseFiles=true; p.canChooseDirectories=false
@@ -1105,5 +1116,145 @@ struct KeyframePromptView: View {
                 Button(copied ? "已复制" : "复制完整提示词") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(prompt,forType:.string); copied=true }.buttonStyle(.borderedProminent)
             }
         }.padding(20).frame(width:680,height:590)
+    }
+}
+
+
+// MARK: - Cloud keyframe generation
+// Credentials are session-only and never serialized into project files or UserDefaults.
+enum CloudKeyframeAPI {
+    struct Response: Decodable {
+        struct Item: Decodable { let b64_json: String }
+        let data: [Item]
+    }
+    static func generate(key: String, model: String, prompt: String, layout: RIFEGrid, highResolution: Bool, reference: Data?) async throws -> (Data, Int, Int) {
+        guard !key.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { throw RenderError(message:"请填写自己的 OpenAI API Key") }
+        let size: String
+        if highResolution {
+            // 768 pixels per square cell, subject to model-specific size limits.
+            size = "\(layout.columns*768)x\(layout.rows*768)"
+        } else {
+            size = layout == .portraitSix ? "1024x1536" : layout == .nine ? "1024x1024" : "1536x1024"
+        }
+        let endpoint = reference == nil ? "generations" : "edits"
+        var request = URLRequest(url: URL(string:"https://api.openai.com/v1/images/"+endpoint)!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 300
+        request.setValue("Bearer "+key.trimmingCharacters(in:.whitespacesAndNewlines),forHTTPHeaderField:"Authorization")
+        let fields = ["model":model,"prompt":prompt,"size":size,"quality":"high","output_format":"jpeg","output_compression":"90","n":"1"]
+        if let reference {
+            let boundary = "StoryBloom-"+UUID().uuidString
+            request.setValue("multipart/form-data; boundary="+boundary,forHTTPHeaderField:"Content-Type")
+            var body = Data()
+            for (k,v) in fields {
+                body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(k)\"\r\n\r\n\(v)\r\n".utf8))
+            }
+            body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"image\"; filename=\"reference.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".utf8))
+            body.append(reference)
+            body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+            request.httpBody = body
+        } else {
+            var json: [String:Any] = fields
+            json["n"] = 1; json["output_compression"] = 90
+            request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject:json)
+        }
+        let upload = request.httpBody?.count ?? 0
+        let (data,response) = try await URLSession.shared.data(for:request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let obj = (try? JSONSerialization.jsonObject(with:data)) as? [String:Any]
+            let msg = (obj?["error"] as? [String:Any])?["message"] as? String ?? "图像服务请求失败"
+            throw RenderError(message:msg)
+        }
+        let parsed = try JSONDecoder().decode(Response.self,from:data)
+        guard let encoded = parsed.data.first?.b64_json, let image = Data(base64Encoded:encoded), NSImage(data:image) != nil else { throw RenderError(message:"服务未返回有效图片") }
+        return (image,upload,data.count)
+    }
+}
+struct CloudKeyframeView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State var layout: RIFEGrid
+    let apply: (Data,RIFEGrid)->Void
+    @AppStorage("storybloom.character") private var character = "A little girl in pink pajamas, twin braids and flower hair clips, and a little boy with short hair in blue pajamas."
+    @AppStorage("storybloom.style") private var style = "Detailed watercolor children's picture book, visible paper texture, soft pastel colors."
+    @AppStorage("storybloom.imageModel") private var model = "gpt-image-2"
+    @State private var key = ""
+    @State private var action = "The girl holds her toothbrush and brushes gently from left to right, then returns to the starting pose."
+    @State private var highResolution = false
+    @State private var reference: Data?
+    @State private var result: Data?
+    @State private var busy = false
+    @State private var message = "输入动作后生成完整宫格。API 独立计费。"
+    @State private var bytes = 0
+    @State private var task: Task<Void,Never>?
+    var prompt: String {
+        """
+        Create one contact sheet with exactly \(layout.columns) columns and \(layout.rows) rows of complete consecutive animation poses. Each cell shows the entire same scene, not a crop of a larger image. Equal cells, no borders, labels, gutters or text.
+        Characters: \(character)
+        Style: \(style)
+        Action: \(action)
+        If a reference image is supplied, preserve its character identity and artistic style. Same fixed camera, background, lighting, clothes and proportions in every cell. Change poses gradually, with visible consistent props and limbs. Neighboring poses must be suitable for optical-flow interpolation.
+        """
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:12) {
+            Text("AI 自动生成绘本关键帧").font(.title2.bold())
+            Text("仅将绘图请求交给云端；拆图、RIFE 插帧和视频编码均在本地。").font(.caption)
+            HStack(alignment:.top,spacing:16) {
+                ScrollView {
+                    VStack(alignment:.leading,spacing:10) {
+                        SecureField("OpenAI API Key（本次窗口使用）",text:$key)
+                        TextField("图像模型",text:$model)
+                        Text("角色描述").font(.headline)
+                        TextEditor(text:$character).frame(height:65).border(Color.secondary.opacity(0.25))
+                        TextField("画风",text:$style)
+                        Text("动作描述").font(.headline)
+                        TextEditor(text:$action).frame(height:90).border(Color.secondary.opacity(0.25))
+                        Picker("宫格",selection:$layout) { ForEach(RIFEGrid.allCases) { Text($0.rawValue).tag($0) } }
+                        Toggle("高清宫格（每格约768像素，需模型支持）",isOn:$highResolution)
+                        HStack {
+                            Button("导入角色参考图",action:chooseReference)
+                            if reference != nil { Button("移除") { reference=nil }; Text("已载入").font(.caption) }
+                        }
+                        Text("JPEG 90% · API 费用独立于 ChatGPT 订阅").font(.caption).foregroundStyle(.secondary)
+                    }.disabled(busy)
+                }.frame(width:350,height:390)
+                VStack {
+                    if let result, let im=NSImage(data:result) { Image(nsImage:im).resizable().scaledToFit().frame(width:370,height:330) }
+                    else { Image(systemName:"photo.on.rectangle.angled").font(.system(size:58)).foregroundStyle(.secondary).frame(width:370,height:330) }
+                    if bytes>0 { Text("本次 API 请求及响应正文：\(Double(bytes)/1_000_000,specifier:"%.2f") MB").font(.caption) }
+                }
+            }
+            Text(message).font(.caption).textSelection(.enabled)
+            if busy { ProgressView(); Button("取消请求") { task?.cancel() } }
+            HStack {
+                Button("关闭") { task?.cancel(); dismiss() }
+                Spacer()
+                Button("AI 生成宫格",action:generate).buttonStyle(.borderedProminent).disabled(busy || key.isEmpty || action.isEmpty)
+                Button("自动拆分并导入") { if let result { apply(result,layout); dismiss() } }.disabled(result == nil || busy)
+            }
+        }.padding(20).frame(width:800,height:560)
+        .onDisappear { task?.cancel() }
+        .onChange(of:layout) { _ in result=nil }
+        .onChange(of:action) { _ in result=nil }
+        .onChange(of:highResolution) { _ in result=nil }
+    }
+    func chooseReference() {
+        let p=NSOpenPanel(); p.allowedContentTypes=[.image]
+        guard p.runModal() == .OK, let url=p.url, let image=NSImage(contentsOf:url), let cg=image.cgImage(forProposedRect:nil,context:nil,hints:nil) else { return }
+        reference=NSBitmapImageRep(cgImage:cg).representation(using:.jpeg,properties:[.compressionFactor:0.85])
+        result=nil
+    }
+    func generate() {
+        let k=key,m=model,p=prompt,l=layout,h=highResolution,ref=reference
+        busy=true; result=nil; bytes=0; message="正在请求云端生成关键帧…"
+        task=Task {
+            do {
+                let (image,upload,download)=try await CloudKeyframeAPI.generate(key:k,model:m,prompt:p,layout:l,highResolution:h,reference:ref)
+                try Task.checkCancellation()
+                result=image; bytes=upload+download; message="生成完成。确认每格都是完整画面后自动拆分。"
+            } catch { message=error is CancellationError ? "请求已取消（服务端可能仍计费）" : error.localizedDescription }
+            busy=false
+        }
     }
 }
