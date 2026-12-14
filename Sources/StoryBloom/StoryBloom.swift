@@ -1002,11 +1002,17 @@ struct RIFEWorkbench: View {
         .onChange(of:enhance) { _ in clearResult() }
         .sheet(isPresented:$showPrompt) { KeyframePromptView(grid:grid) }
         .sheet(isPresented:$showCloudImages) {
-            CloudKeyframeView(layout:grid) { data, chosenLayout in
+            CloudKeyframeView(layout:grid) { images, chosenLayout, independent in
                 clearResult()
-                grid = chosenLayout
-                source = data
-                resplit()
+                if independent {
+                    source = nil
+                    frames = images
+                    message = "已导入高清独立关键帧：\(images.count) 张"
+                } else if let data = images.first {
+                    grid = chosenLayout
+                    source = data
+                    resplit()
+                }
                 showCloudImages = false
             }
         }
@@ -1127,10 +1133,12 @@ enum CloudKeyframeAPI {
         struct Item: Decodable { let b64_json: String }
         let data: [Item]
     }
-    static func generate(key: String, model: String, prompt: String, layout: RIFEGrid, highResolution: Bool, reference: Data?, outputFormat: String, compression: Int) async throws -> (Data, Int, Int) {
+    static func generate(key: String, model: String, prompt: String, layout: RIFEGrid, highResolution: Bool, reference: Data?, outputFormat: String, compression: Int, singleFrame: Bool = false) async throws -> (Data, Int, Int) {
         guard !key.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { throw RenderError(message:"请填写自己的 OpenAI API Key") }
         let size: String
-        if highResolution {
+        if singleFrame {
+            size = "1024x1024"
+        } else if highResolution {
             // 768 pixels per square cell, subject to model-specific size limits.
             size = "\(layout.columns*768)x\(layout.rows*768)"
         } else {
@@ -1171,105 +1179,256 @@ enum CloudKeyframeAPI {
         return (image,upload,data.count)
     }
 }
+
+// MARK: - Motion planning and quality checks
+enum MotionBeatPlanner {
+    static func beats(action: String, count: Int, partner: String, loop: Bool) -> [String] {
+        let a = action.lowercased()
+        let phases: [String]
+        if a.contains("刷牙") || a.contains("brush") || a.contains("tooth") {
+            phases = ["toothbrush touching left front teeth, relaxed wrist",
+                      "small horizontal brushing stroke toward center",
+                      "brush reaches center teeth, hand remains close to mouth",
+                      "small stroke toward right teeth, wrist gently rotates",
+                      "brush at right front teeth, mouth and grip consistent",
+                      "reverse stroke toward center",
+                      "brush passes center teeth again",
+                      "return toward left front teeth"]
+        } else if a.contains("挥手") || a.contains("wave") {
+            phases = ["raised hand centered, elbow steady","wrist tilts slightly outward","hand reaches outer position","wrist moves back toward center","hand tilts inward","hand reaches inner position","return toward center","relaxed raised hand"]
+        } else if a.contains("走") || a.contains("walk") {
+            phases = ["left foot forward contact","weight transfers forward","right foot passes standing leg","right foot swings forward","right foot contact","weight transfers forward","left foot passes standing leg","left foot swings forward"]
+        } else if a.contains("眨眼") || a.contains("blink") {
+            phases = ["eyes open, relaxed smile","eyelids begin lowering","eyes half closed","eyes closed briefly","eyelids rise halfway","eyes reopen","relaxed smile","eyes open"]
+        } else {
+            phases = ["establish starting pose for the requested action","begin a small purposeful motion","continue the same motion gradually","approach the midpoint of the action","reach the main action pose","continue with a small controlled motion","ease out of the motion","settle into a natural pose"]
+        }
+        let secondary = ["relaxed starting pose","small gaze change","natural blink","slight head movement","subtle reaction","gentle return","relaxed expression","settle naturally"]
+        let n = max(2,count)
+        return (0..<n).map { i in
+            let index = Int((Double(i)*Double(phases.count-1)/Double(n-1)).rounded())
+            let primary = loop && i == n-1 ? phases[0] : phases[index]
+            let other = loop && i == n-1 ? secondary[0] : secondary[index]
+            return "Main character: \(primary)." + (partner.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ? "" : " Second character: \(partner); \(other).")
+        }
+    }
+}
+enum FrameQualityCheck {
+    static func inspect(_ frames:[Data], loop:Bool) -> [String] {
+        guard frames.count >= 2 else { return ["至少需要两张有效关键帧。"] }
+        var issues:[String] = []
+        var features:[[Double]] = []
+        var firstSize:CGSize?
+        for (i,data) in frames.enumerated() {
+            guard let src=CGImageSourceCreateWithData(data as CFData,nil), let cg=CGImageSourceCreateImageAtIndex(src,0,nil) else { issues.append("第 \(i+1) 帧无法解码"); continue }
+            let size=CGSize(width:cg.width,height:cg.height)
+            if let firstSize, size != firstSize { issues.append("第 \(i+1) 帧尺寸与首帧不一致") }
+            else if firstSize == nil { firstSize=size }
+            if min(cg.width,cg.height)<480 { issues.append("第 \(i+1) 帧短边不足480像素，放大不能恢复细节") }
+            var pixels=[UInt8](repeating:0,count:32*32*4)
+            let ok=pixels.withUnsafeMutableBytes { raw -> Bool in
+                guard let context=CGContext(data:raw.baseAddress,width:32,height:32,bitsPerComponent:8,bytesPerRow:128,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+                context.draw(cg,in:CGRect(x:0,y:0,width:32,height:32)); return true
+            }
+            if ok { features.append(stride(from:0,to:pixels.count,by:4).map { (Double(pixels[$0])+Double(pixels[$0+1])+Double(pixels[$0+2]))/765 }) }
+        }
+        func distance(_ a:[Double],_ b:[Double])->Double { zip(a,b).reduce(0) { $0+abs($1.0-$1.1) }/Double(max(1,a.count)) }
+        if features.count == frames.count {
+            for i in 1..<features.count {
+                let d=distance(features[i-1],features[i])
+                if d>0.16 { issues.append("第 \(i) → \(i+1) 帧整体亮度/构图差异较大，可能产生跳变") }
+                if d<0.003 { issues.append("第 \(i) → \(i+1) 帧变化很小，动作可能不明显") }
+            }
+            if loop && distance(features[0],features[features.count-1])>0.10 { issues.append("首尾画面差异较大，循环可能不自然") }
+        }
+        return issues
+    }
+}
 struct CloudKeyframeView: View {
     @Environment(\.dismiss) private var dismiss
     @State var layout: RIFEGrid
-    let apply: (Data,RIFEGrid)->Void
+    let apply: ([Data],RIFEGrid,Bool)->Void
     @AppStorage("storybloom.character") private var character = "A little girl in pink pajamas, twin braids and flower hair clips, and a little boy with short hair in blue pajamas."
     @AppStorage("storybloom.style") private var style = "Detailed watercolor children's picture book, visible paper texture, soft pastel colors."
     @AppStorage("storybloom.imageModel") private var model = "gpt-image-2"
-    @State private var key = ""
-    @State private var action = "The girl holds her toothbrush and brushes gently from left to right, then returns to the starting pose."
-    @State private var highResolution = false
     @AppStorage("storybloom.imageFormat") private var outputFormat = "webp"
     @AppStorage("storybloom.imageCompression") private var compression = 80
+    @State private var key = ""
+    @State private var action = "女孩认真刷牙，牙刷左右往复移动"
+    @State private var partner = "男孩拿着水杯，轻轻眨眼并点头"
+    @State private var highResolution = false
+    @State private var independent = false
+    @State private var loop = true
     @State private var reference: Data?
-    @State private var result: Data?
+    @State private var referenceName = ""
+    @State private var result: [Data] = []
+    @State private var warnings: [String] = []
     @State private var busy = false
-    @State private var message = "输入动作后生成完整宫格。API 独立计费。"
+    @State private var message = "选择动作，自动编排连续关键帧。API 独立计费。"
     @State private var bytes = 0
+    @State private var completed = 0
     @State private var task: Task<Void,Never>?
-    var prompt: String {
+    var count: Int { layout.columns*layout.rows }
+    var beats: [String] { MotionBeatPlanner.beats(action:action,count:count,partner:partner,loop:loop) }
+    var common: String {
         """
-        Create one contact sheet with exactly \(layout.columns) columns and \(layout.rows) rows of complete consecutive animation poses. Each cell shows the entire same scene, not a crop of a larger image. Equal cells, no borders, labels, gutters or text.
         Characters: \(character)
         Style: \(style)
-        Action: \(action)
-        If a reference image is supplied, preserve its character identity and artistic style. Same fixed camera, background, lighting, clothes and proportions in every cell. Change poses gradually, with visible consistent props and limbs. Neighboring poses must be suitable for optical-flow interpolation.
+        Main action: \(action)
+        Secondary character action (if present): \(partner)
+        Keep the camera absolutely fixed, preserve identity, clothing, proportions, background, props, lighting and watercolor texture. Change only the intended pose in small increments. No extra limbs, no text, no borders. If a reference is supplied preserve its character design and scene layout.
+        """
+    }
+    var prompt: String {
+        """
+        Create ONE contact sheet with exactly \(layout.columns) columns and \(layout.rows) rows, in reading order. Every cell must contain the same COMPLETE scene, never a crop of a larger picture. Equal cells without gutters.
+        \(common)
+        Follow this animation timing sheet:
+        \(beats.enumerated().map { "Frame \($0.offset+1): \($0.element)" }.joined(separator:"\n"))
         """
     }
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
-            Text("AI 自动生成绘本关键帧").font(.title2.bold())
-            Text("仅将绘图请求交给云端；拆图、RIFE 插帧和视频编码均在本地。").font(.caption)
+            Text("AI 动作导演 · 高清关键帧").font(.title2.bold())
+            Text("自动编排动作，不需要手动选择人物部位。").font(.caption)
             HStack(alignment:.top,spacing:16) {
                 ScrollView {
                     VStack(alignment:.leading,spacing:10) {
                         SecureField("OpenAI API Key（本次窗口使用）",text:$key)
                         TextField("图像模型",text:$model)
-                        Text("角色描述").font(.headline)
+                        Text("固定角色").font(.headline)
                         TextEditor(text:$character).frame(height:65).border(Color.secondary.opacity(0.25))
                         TextField("画风",text:$style)
-                        Text("动作描述").font(.headline)
-                        TextEditor(text:$action).frame(height:90).border(Color.secondary.opacity(0.25))
-                        Picker("宫格",selection:$layout) { ForEach(RIFEGrid.allCases) { Text($0.rawValue).tag($0) } }
-                        Toggle("高清宫格（每格约768像素，需模型支持）",isOn:$highResolution)
+                        Text("主要动作").font(.headline)
+                        TextEditor(text:$action).frame(height:58).border(Color.secondary.opacity(0.25))
+                        Text("第二角色动作（可留空）").font(.headline)
+                        TextEditor(text:$partner).frame(height:54).border(Color.secondary.opacity(0.25))
+                        Picker("关键帧数量",selection:$layout) { ForEach(RIFEGrid.allCases) { Text($0.rawValue).tag($0) } }
+                        Toggle("首尾姿势一致",isOn:$loop)
+                        Picker("生成方式",selection:$independent) {
+                            Text("省流宫格（1次请求）").tag(false)
+                            Text("高清独立帧（逐张请求）").tag(true)
+                        }
+                        if !independent { Toggle("高清宫格（需模型支持）",isOn:$highResolution) }
+                        Text(independent ? "本次最多 \(count) 次付费请求。每帧1024×1024，以上一帧作为参考，费用和流量较高。" : "本次1次付费请求，适合先试动作。").font(.caption).foregroundStyle(.secondary)
                         HStack {
                             Button("导入角色参考图",action:chooseReference)
-                            if reference != nil { Button("移除") { reference=nil }; Text("已载入").font(.caption) }
+                            if reference != nil { Button("移除") { reference=nil; referenceName="" }; Text(referenceName).lineLimit(1).font(.caption) }
                         }
-                        Text("服务端图片压缩").font(.headline)
-                        Picker("输出格式",selection:$outputFormat) {
-                            Text("WebP（推荐）").tag("webp")
-                            Text("JPEG").tag("jpeg")
-                        }.pickerStyle(.segmented)
-                        Picker("编码质量",selection:$compression) {
-                            Text("省流 60").tag(60)
-                            Text("均衡 80").tag(80)
-                            Text("高清 90").tag(90)
-                            Text("最高 100").tag(100)
-                        }
-                        Text("服务端编码后再下载，保留像素尺寸。数值越低通常文件越小；不保证固定文件大小。API 费用独立于 ChatGPT 订阅。").font(.caption).foregroundStyle(.secondary)
+                        if reference != nil { Button("保存参考图到本地角色库") { saveReference() } }
+                        Button("从角色库载入参考图") { loadReference() }
+                        Text("服务端压缩").font(.headline)
+                        Picker("格式",selection:$outputFormat) { Text("WebP").tag("webp"); Text("JPEG").tag("jpeg") }.pickerStyle(.segmented)
+                        Picker("质量",selection:$compression) { Text("60 省流").tag(60); Text("80 均衡").tag(80); Text("90 高清").tag(90); Text("100").tag(100) }
                     }.disabled(busy)
-                }.frame(width:350,height:390)
-                VStack {
-                    if let result, let im=NSImage(data:result) { Image(nsImage:im).resizable().scaledToFit().frame(width:370,height:330) }
-                    else { Image(systemName:"photo.on.rectangle.angled").font(.system(size:58)).foregroundStyle(.secondary).frame(width:370,height:330) }
-                    if bytes>0 { Text("本次 API 请求及响应正文：\(Double(bytes)/1_000_000,specifier:"%.2f") MB").font(.caption) }
-                    if let result { Text("压缩后图片：\(Double(result.count)/1_000_000,specifier:"%.2f") MB").font(.caption) }
-                }
+                }.frame(width:350,height:510)
+                ScrollView {
+                    VStack(alignment:.leading,spacing:10) {
+                        if result.isEmpty {
+                            Text("自动动作编排").font(.headline)
+                            ForEach(beats.indices,id:\.self) { i in Text("\(i+1). \(beats[i])").font(.caption).padding(.vertical,2) }
+                        } else {
+                            LazyVGrid(columns:Array(repeating:GridItem(.flexible()),count:3),spacing:5) {
+                                ForEach(result.indices,id:\.self) { i in
+                                    if let im=NSImage(data:result[i]) { Image(nsImage:im).resizable().scaledToFit().frame(height:110) }
+                                }
+                            }
+                            Text("基础质量检查").font(.headline)
+                            if warnings.isEmpty { Text("未发现明显尺寸或整体画面差异异常。仍需观看动作效果。").font(.caption) }
+                            ForEach(warnings,id:\.self) { item in Text(item).font(.caption).foregroundStyle(.orange) }
+                        }
+                        if bytes>0 { Text("成功请求及响应正文累计：\(Double(bytes)/1_000_000,specifier:"%.2f") MB").font(.caption) }
+                    }
+                }.frame(width:400,height:510)
             }
             Text(message).font(.caption).textSelection(.enabled)
-            if busy { ProgressView(); Button("取消请求") { task?.cancel() } }
+            if busy { ProgressView(value:Double(completed),total:Double(independent ? count : 1)); Button("取消") { task?.cancel() } }
             HStack {
-                Button("关闭") { task?.cancel(); dismiss() }
-                Spacer()
-                Button("AI 生成宫格",action:generate).buttonStyle(.borderedProminent).disabled(busy || key.isEmpty || action.isEmpty)
-                Button("自动拆分并导入") { if let result { apply(result,layout); dismiss() } }.disabled(result == nil || busy)
+                Button("关闭") { task?.cancel(); dismiss() }; Spacer()
+                Button(independent ? "生成高清序列" : "AI 生成宫格",action:generate).buttonStyle(.borderedProminent).disabled(busy || key.isEmpty || action.isEmpty)
+                Button("导入智能插帧") { apply(result,layout,independent); dismiss() }.disabled(result.isEmpty || busy || (independent && result.count != count))
             }
-        }.padding(20).frame(width:800,height:560)
+        }.padding(20).frame(width:840,height:700)
         .onDisappear { task?.cancel() }
-        .onChange(of:layout) { _ in result=nil }
-        .onChange(of:action) { _ in result=nil }
-        .onChange(of:highResolution) { _ in result=nil }
-        .onChange(of:outputFormat) { _ in result=nil }
-        .onChange(of:compression) { _ in result=nil }
+        .onChange(of:layout) { _ in invalidate() }
+        .onChange(of:action) { _ in invalidate() }
+        .onChange(of:partner) { _ in invalidate() }
+        .onChange(of:independent) { _ in invalidate() }
+        .onChange(of:loop) { _ in invalidate() }
+        .onChange(of:character) { _ in invalidate() }
+        .onChange(of:style) { _ in invalidate() }
+        .onChange(of:highResolution) { _ in invalidate() }
+        .onChange(of:outputFormat) { _ in invalidate() }
+        .onChange(of:compression) { _ in invalidate() }
     }
+    func invalidate() { if !busy { result=[]; warnings=[] } }
     func chooseReference() {
         let p=NSOpenPanel(); p.allowedContentTypes=[.image]
-        guard p.runModal() == .OK, let url=p.url, let image=NSImage(contentsOf:url), let cg=image.cgImage(forProposedRect:nil,context:nil,hints:nil) else { return }
-        reference=NSBitmapImageRep(cgImage:cg).representation(using:.jpeg,properties:[.compressionFactor:0.85])
-        result=nil
+        guard p.runModal() == .OK, let url=p.url, let data=try? Data(contentsOf:url), let jpeg=Self.jpeg(data) else { return }
+        reference=jpeg; referenceName=url.lastPathComponent; invalidate()
+    }
+    static func jpeg(_ data:Data)->Data? {
+        guard let src=CGImageSourceCreateWithData(data as CFData,nil), let cg=CGImageSourceCreateThumbnailAtIndex(src,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:1024,kCGImageSourceCreateThumbnailWithTransform:true] as CFDictionary) else { return nil }
+        return NSBitmapImageRep(cgImage:cg).representation(using:.jpeg,properties:[.compressionFactor:0.85])
+    }
+    func library() throws -> URL {
+        let dir=try FileManager.default.url(for:.applicationSupportDirectory,in:.userDomainMask,appropriateFor:nil,create:true).appendingPathComponent("StoryBloom/Characters",isDirectory:true)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        return dir
+    }
+    func saveReference() {
+        guard let reference else { return }
+        do {
+            let p=NSSavePanel(); p.directoryURL=try library(); p.allowedContentTypes=[.jpeg]; p.nameFieldStringValue="角色参考.jpg"
+            if p.runModal() == .OK, let url=p.url { try reference.write(to:url,options:.atomic); message="角色参考已保存到本地" }
+        } catch { message=error.localizedDescription }
+    }
+    func loadReference() {
+        do {
+            let p=NSOpenPanel(); p.directoryURL=try library(); p.allowedContentTypes=[.image]
+            if p.runModal() == .OK, let url=p.url, let jpeg=Self.jpeg(try Data(contentsOf:url)) { reference=jpeg; referenceName=url.lastPathComponent; invalidate() }
+        } catch { message=error.localizedDescription }
     }
     func generate() {
         let k=key,m=model,p=prompt,l=layout,h=highResolution,ref=reference,format=outputFormat,q=compression
-        busy=true; result=nil; bytes=0; message="正在请求云端生成关键帧…"
+        let separate=independent, plan=beats, base=common, cyclic=loop
+        if separate {
+            let alert=NSAlert(); alert.messageText="生成 \(plan.count) 张高清独立关键帧？"; alert.informativeText="将逐张发送付费图像请求，实际费用由 API 平台决定。"; alert.addButton(withTitle:"开始"); alert.addButton(withTitle:"取消")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        busy=true; result=[]; warnings=[]; bytes=0; completed=0
         task=Task {
             do {
-                let (image,upload,download)=try await CloudKeyframeAPI.generate(key:k,model:m,prompt:p,layout:l,highResolution:h,reference:ref,outputFormat:format,compression:q)
-                try Task.checkCancellation()
-                result=image; bytes=upload+download; message="生成完成。确认每格都是完整画面后自动拆分。"
-            } catch { message=error is CancellationError ? "请求已取消（服务端可能仍计费）" : error.localizedDescription }
+                if separate {
+                    var previous=ref
+                    var first:Data?
+                    for (i,beat) in plan.enumerated() {
+                        try Task.checkCancellation()
+                        if cyclic && i == plan.count-1, let first {
+                            result.append(first); completed=i+1; break
+                        }
+                        message="正在生成高清关键帧 \(i+1)/\(plan.count)…"
+                        let prompt = "\(base)\nGenerate ONE complete square illustration, not a contact sheet. This is frame \(i+1) of \(plan.count). Pose: \(beat) Preserve the reference image composition closely. Change only the pose."
+                        let (image,u,d)=try await CloudKeyframeAPI.generate(key:k,model:m,prompt:prompt,layout:l,highResolution:false,reference:previous,outputFormat:format,compression:q,singleFrame:true)
+                        try Task.checkCancellation()
+                        guard let src=CGImageSourceCreateWithData(image as CFData,nil), let cg=CGImageSourceCreateImageAtIndex(src,0,nil) else { throw RenderError(message:"无法解码关键帧") }
+                        let png=RIFEStudioEngine.png(cg)
+                        guard !png.isEmpty else { throw RenderError(message:"关键帧转换失败") }
+                        if first == nil { first=png }
+                        result.append(png); bytes += u+d; completed=i+1
+                        previous=Self.jpeg(image) ?? previous
+                    }
+                    warnings=FrameQualityCheck.inspect(result,loop:cyclic)
+                } else {
+                    message="正在生成动作宫格…"
+                    let (image,u,d)=try await CloudKeyframeAPI.generate(key:k,model:m,prompt:p,layout:l,highResolution:h,reference:ref,outputFormat:format,compression:q)
+                    try Task.checkCancellation()
+                    let split=try RIFEStudioEngine.split(image,grid:l)
+                    warnings=FrameQualityCheck.inspect(split,loop:cyclic)
+                    result=[image]; bytes=u+d; completed=1
+                }
+                message="生成完成，请检查关键帧后导入。"
+            } catch { message=Task.isCancelled ? "已取消；已提交请求仍可能计费" : error.localizedDescription }
             busy=false
         }
     }
