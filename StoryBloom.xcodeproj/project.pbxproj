@@ -1,0 +1,25 @@
+// !$*UTF8*$!
+{
+ archiveVersion = 1;
+ classes = {};
+ objectVersion = 56;
+ objects = {
+ A10000000000000000000001 = {isa = PBXProject; buildConfigurationList = A10000000000000000000002; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; knownRegions = (en, Base); mainGroup = A10000000000000000000003; productRefGroup = A10000000000000000000004; projectDirPath = ""; projectRoot = ""; targets = (A10000000000000000000005); };
+ A10000000000000000000003 = {isa = PBXGroup; children = (A10000000000000000000006, A10000000000000000000004); sourceTree = "<group>"; };
+ A10000000000000000000004 = {isa = PBXGroup; children = (A10000000000000000000007); name = Products; sourceTree = "<group>"; };
+ A10000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/StoryBloom/StoryBloom.swift; sourceTree = SOURCE_ROOT; };
+ A10000000000000000000007 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = StoryBloom.app; sourceTree = BUILT_PRODUCTS_DIR; };
+ A10000000000000000000008 = {isa = PBXBuildFile; fileRef = A10000000000000000000006; };
+ A10000000000000000000009 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000008); runOnlyForDeploymentPostprocessing = 0; };
+ A1000000000000000000000A = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+ A1000000000000000000000B = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+ A10000000000000000000005 = {isa = PBXNativeTarget; buildConfigurationList = A1000000000000000000000C; buildPhases = (A10000000000000000000009,A1000000000000000000000A,A1000000000000000000000B); buildRules = (); dependencies = (); name = StoryBloom; productName = StoryBloom; productReference = A10000000000000000000007; productType = "com.apple.product-type.application"; };
+ A10000000000000000000002 = {isa = XCConfigurationList; buildConfigurations = (A1000000000000000000000D,A1000000000000000000000E); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+ A1000000000000000000000C = {isa = XCConfigurationList; buildConfigurations = (A1000000000000000000000F,A10000000000000000000010); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+ A1000000000000000000000D = {isa = XCBuildConfiguration; name = Debug; buildSettings = {SDKROOT = macosx; MACOSX_DEPLOYMENT_TARGET = 13.0; SWIFT_VERSION = 5.0; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; DEBUG_INFORMATION_FORMAT = dwarf; }; };
+ A1000000000000000000000E = {isa = XCBuildConfiguration; name = Release; buildSettings = {SDKROOT = macosx; MACOSX_DEPLOYMENT_TARGET = 13.0; SWIFT_VERSION = 5.0; SWIFT_OPTIMIZATION_LEVEL = "-O"; }; };
+ A1000000000000000000000F = {isa = XCBuildConfiguration; name = Debug; buildSettings = {PRODUCT_NAME = "$(TARGET_NAME)"; PRODUCT_BUNDLE_IDENTIFIER = com.storybloom.editor; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.video"; INFOPLIST_KEY_CFBundleDisplayName = StoryBloom; CODE_SIGN_STYLE = Automatic; CODE_SIGN_IDENTITY = "-"; ENABLE_APP_SANDBOX = NO; MARKETING_VERSION = 0.1.1; CURRENT_PROJECT_VERSION = 2; }; };
+ A10000000000000000000010 = {isa = XCBuildConfiguration; name = Release; buildSettings = {PRODUCT_NAME = "$(TARGET_NAME)"; PRODUCT_BUNDLE_IDENTIFIER = com.storybloom.editor; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.video"; INFOPLIST_KEY_CFBundleDisplayName = StoryBloom; CODE_SIGN_STYLE = Automatic; CODE_SIGN_IDENTITY = "-"; ENABLE_APP_SANDBOX = NO; MARKETING_VERSION = 0.1.1; CURRENT_PROJECT_VERSION = 2; }; };
+ };
+ rootObject = A10000000000000000000001;
+}
