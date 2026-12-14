@@ -20,8 +20,27 @@ enum Motion: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 struct Project: Codable { var scenes: [Scene]; var voice: String; var speech: Bool }
 
+final class StoryBloomAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+    }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            NSApp.windows.first(where: { $0.canBecomeKey && $0.isVisible })?.makeKeyAndOrderFront(nil)
+        }
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}
+
 @main struct StoryBloom: App {
-    var body: some SwiftUI.Scene { WindowGroup { Studio().frame(minWidth: 1000, minHeight: 680) }.windowStyle(.titleBar) }
+    @NSApplicationDelegateAdaptor(StoryBloomAppDelegate.self) private var appDelegate
+    var body: some SwiftUI.Scene {
+        WindowGroup("StoryBloom 绘本动画工坊") {
+            Studio().frame(minWidth: 1000, minHeight: 680)
+        }.windowStyle(.titleBar)
+    }
 }
 
 struct Studio: View {
