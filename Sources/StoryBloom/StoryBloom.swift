@@ -502,31 +502,46 @@ struct LocalAnimation: Codable, Sendable {
 enum LocalVision {
     static func suggest(_ data: Data, action: LocalAction) throws -> [MotionRegion] {
         let handler = VNImageRequestHandler(data: data, options: [:])
+        guard let source = NSImage(data: data), let cg = source.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return [] }
+        let w = Double(cg.width), h = Double(cg.height), unit = min(w,h)
+        func region(_ x: Double,_ y: Double,_ radius: Double) -> MotionRegion {
+            MotionRegion(x: max(0,min(1,x)), y: max(0,min(1,y)), radius: max(0.025,min(0.4,radius)))
+        }
         if action == .brush || action == .wave || action == .breathe {
             let request = VNDetectHumanBodyPoseRequest()
             try handler.perform([request])
             let found = (request.results ?? []).compactMap { observation -> MotionRegion? in
-                guard let points = try? observation.recognizedPoints(.all) else { return nil }
+                guard let pts = try? observation.recognizedPoints(.all) else { return nil }
                 if action == .breathe {
-                    guard let l = points[.leftShoulder], let r = points[.rightShoulder], l.confidence > 0.2, r.confidence > 0.2 else { return nil }
-                    return MotionRegion(x: Double((l.location.x+r.location.x)/2), y: Double(1-(l.location.y+r.location.y)/2)+0.1, radius: 0.17)
+                    guard let l = pts[.leftShoulder], let r = pts[.rightShoulder], l.confidence > 0.3, r.confidence > 0.3 else { return nil }
+                    let distance = hypot(Double(l.location.x-r.location.x)*w,Double(l.location.y-r.location.y)*h)/unit
+                    return region(Double((l.location.x+r.location.x)/2),Double(1-(l.location.y+r.location.y)/2)+0.06,distance*0.65)
                 }
-                let wrists = [points[.leftWrist],points[.rightWrist]].compactMap { $0 }.filter { $0.confidence > 0.25 }
+                let wrists = [pts[.leftWrist],pts[.rightWrist]].compactMap { $0 }.filter { $0.confidence > 0.35 }
                 guard let wrist = wrists.max(by: { $0.location.y < $1.location.y }) else { return nil }
-                return MotionRegion(x: Double(wrist.location.x), y: Double(1-wrist.location.y), radius: 0.12)
+                return region(Double(wrist.location.x),Double(1-wrist.location.y),0.12)
             }
-            if !found.isEmpty { return found }
+            return found
         }
-        if action == .nod || action == .blink || action == .talk {
-            let request = VNDetectFaceRectanglesRequest()
-            try handler.perform([request])
-            return (request.results ?? []).map { face in
-                let b = face.boundingBox
-                let y = action == .blink ? b.minY + b.height*0.65 : action == .talk ? b.minY+b.height*0.25 : b.midY
-                return MotionRegion(x: Double(b.midX), y: Double(1-y), radius: Double(max(b.width,b.height)) * (action == .nod ? 0.65 : 0.24))
+        let request = VNDetectFaceLandmarksRequest()
+        try handler.perform([request])
+        return (request.results ?? []).flatMap { face -> [MotionRegion] in
+            let b = face.boundingBox
+            if action == .nod {
+                return [region(Double(b.midX),Double(1-b.midY),max(Double(b.width)*w,Double(b.height)*h)/unit*0.63)]
+            }
+            let features: [VNFaceLandmarkRegion2D] = action == .blink
+                ? [face.landmarks?.leftEye,face.landmarks?.rightEye].compactMap { $0 }
+                : [face.landmarks?.outerLips].compactMap { $0 }
+            return features.compactMap { feature in
+                let points = feature.normalizedPoints
+                guard !points.isEmpty else { return nil }
+                let xs = points.map { Double(b.minX + $0.x*b.width) }
+                let ys = points.map { Double(1-b.minY-$0.y*b.height) }
+                guard let x0 = xs.min(), let x1 = xs.max(), let y0 = ys.min(), let y1 = ys.max() else { return nil }
+                return region((x0+x1)/2,(y0+y1)/2,max((x1-x0)*w,(y1-y0)*h)/unit*0.9)
             }
         }
-        return []
     }
 }
 final class LocalAnimationEngine {
@@ -581,6 +596,9 @@ struct AnimationWorkbench: View {
     @State private var config: LocalAnimation
     @State private var duration: Double = 4
     @State private var selected = 0
+    @State private var locating = false
+    @State private var addMode = false
+    @State private var live = false
     @State private var message = "点击自动识别，或在图片上点击需要运动的部位。"
     @State private var busy = false
     @State private var player: AVPlayer?
@@ -588,15 +606,18 @@ struct AnimationWorkbench: View {
     @State private var task: Task<Void,Never>?
     init(scene: Scene, apply: @escaping (LocalAnimation, Double) -> Void) {
         self.scene = scene; self.apply = apply
-        _config = State(initialValue: scene.animation ?? LocalAnimation(sceneID: scene.id))
+        _config = State(initialValue: scene.animation ?? LocalAnimation(sceneID: scene.id, regions: []))
+        _duration = State(initialValue: scene.animation == nil ? 4 : scene.duration)
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("AI 动画工作台 · 本地智能 2D").font(.title2.bold())
-            Text("Vision 辅助定位 + 原画局部变形。无需联网，不生成新肢体或道具。").font(.caption).foregroundStyle(.secondary)
+            Text("选动作 → 点击部位 → 实时试动。自动识别仅作辅助，无需联网。").font(.caption).foregroundStyle(.secondary)
             HStack(alignment: .top, spacing: 20) {
                 if let player {
                     VideoPlayer(player: player).frame(width: 320,height: 500)
+                } else if live, let image = NSImage(data: scene.image), let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    LiveMotionPreview(image: cg, config: config, duration: duration).frame(width: 360,height: 500)
                 } else if let image = NSImage(data: scene.image) {
                     GeometryReader { geo in
                         let scale = min(geo.size.width/max(1,image.size.width),geo.size.height/max(1,image.size.height))
@@ -604,30 +625,40 @@ struct AnimationWorkbench: View {
                         ZStack(alignment: .topLeading) {
                             Image(nsImage: image).resizable().frame(width:w,height:h)
                             ForEach(Array(config.regions.enumerated()), id: \.element.id) { i, region in
-                                Circle().stroke(i == selected ? Color.pink : Color.cyan,lineWidth: 2)
+                                Circle().fill(Color.pink.opacity(0.10)).overlay(Circle().stroke(i == selected ? Color.pink : Color.cyan,lineWidth: 2)).overlay(Text(String(i+1)).font(.caption.bold()).foregroundStyle(.white).padding(4).background(Color.black.opacity(0.65)).clipShape(Circle()))
                                     .frame(width: CGFloat(region.radius)*min(w,h)*2,height: CGFloat(region.radius)*min(w,h)*2)
                                     .position(x:CGFloat(region.x)*w,y:CGFloat(region.y)*h)
                                     .allowsHitTesting(false)
                             }
                             Color.clear.contentShape(Rectangle()).gesture(DragGesture(minimumDistance:0).onEnded { value in
-                                guard config.regions.indices.contains(selected) else { return }
-                                config.regions[selected].x = Double(max(0,min(1,value.location.x/w)))
-                                config.regions[selected].y = Double(max(0,min(1,value.location.y/h)))
+                                let x = Double(max(0,min(1,value.location.x/w)))
+                                let y = Double(max(0,min(1,value.location.y/h)))
+                                if config.regions.isEmpty || addMode {
+                                    guard config.regions.count < 8 else { return }
+                                    config.regions.append(MotionRegion(x:x,y:y,radius:recommendedRadius))
+                                    selected = config.regions.count-1; addMode = false
+                                } else {
+                                    if let hit = config.regions.firstIndex(where: { hypot(($0.x-x)*Double(w),($0.y-y)*Double(h)) < $0.radius*Double(min(w,h)) }) { selected = hit }
+                                    else if config.regions.indices.contains(selected) {
+                                        config.regions[selected].x = x; config.regions[selected].y = y
+                                    }
+                                }
+                                message = "已定位 \(config.regions.count) 个区域，可直接试动。"
                             })
                         }.frame(width:w,height:h).position(x:geo.size.width/2,y:geo.size.height/2)
-                    }.frame(width:320,height:500)
+                    }.frame(width:360,height:500)
                 }
                 VStack(alignment:.leading,spacing:12) {
-                    Picker("动作模板",selection:$config.action) { ForEach(LocalAction.allCases) { Text($0.rawValue).tag($0) } }
+                    Picker("动作模板",selection:$config.action) { ForEach(LocalAction.allCases) { Text($0.rawValue).tag($0) } }.onChange(of: config.action) { _ in clearPreview(); live = false; config.regions = []; selected = 0; message = "请点击动作对应的部位，或尝试自动定位。" }
                     Text(config.action.hint).font(.caption)
-                    Button("AI 自动识别运动区域",action:detect).disabled(busy)
+                    Button(locating ? "识别中…" : "尝试自动定位",action:detect).disabled(busy || locating)
                     HStack {
-                        Button("添加区域") { config.regions.append(MotionRegion()); selected = config.regions.count-1 }.disabled(config.regions.count >= 8)
-                        Button("删除区域") { if config.regions.count>1 { config.regions.remove(at:selected); selected = 0 } }.disabled(config.regions.count <= 1)
+                        Button(addMode ? "请点击图片" : "再添加一处") { live = false; clearPreview(); addMode = true; message = "点击另一处要动的部位。" }.disabled(config.regions.count >= 8)
+                        Button("删除区域") { if config.regions.indices.contains(selected) { config.regions.remove(at:selected); selected = 0 } }.disabled(config.regions.isEmpty)
                     }
-                    Picker("编辑区域",selection:$selected) {
+                    if !config.regions.isEmpty { Picker("编辑区域",selection:$selected) {
                         ForEach(config.regions.indices,id:\.self) { i in Text("区域 \(i+1)").tag(i) }
-                    }
+                    } }
                     if config.regions.indices.contains(selected) {
                         Text("区域大小"); Slider(value:$config.regions[selected].radius,in:0.04...0.4)
                     }
@@ -635,22 +666,39 @@ struct AnimationWorkbench: View {
                     Picker("动画时长",selection:$duration) { ForEach([2.0,4.0,6.0,8.0],id:\.self) { n in Text("\(Int(n)) 秒").tag(n) } }.pickerStyle(.segmented)
                     Text(message).font(.caption).foregroundStyle(.secondary)
                     if busy { ProgressView(); Button("取消生成") { task?.cancel() } }
-                    Button(player == nil ? "生成动画预览" : "重新生成",action:generate).disabled(busy)
+                    Button(live ? "停止试动 / 返回定位" : "立即试动") { clearPreview(); live.toggle() }.disabled(config.regions.isEmpty || busy)
+                    Button(player == nil ? "生成4秒等时长成片预览" : "重新生成",action:generate).disabled(busy || config.regions.isEmpty)
                     if player != nil { Button("返回区域编辑") { clearPreview() } }
                     Spacer()
-                }.frame(width:300)
+                }.frame(width:310)
             }
-            HStack { Button("关闭") { task?.cancel(); dismiss() }; Spacer(); Button("应用到当前分镜") { apply(config,duration); dismiss() }.buttonStyle(.borderedProminent).disabled(busy) }
-        }.padding(20).frame(width:700,height:640)
+            HStack { Button("关闭") { task?.cancel(); dismiss() }; Spacer(); Button("应用到当前分镜") { apply(config,duration); dismiss() }.buttonStyle(.borderedProminent).disabled(busy || locating || config.regions.isEmpty) }
+        }.padding(20).frame(width:750,height:690)
         .onDisappear { task?.cancel(); clearPreview() }
     }
+    var recommendedRadius: Double {
+        switch config.action {
+        case .blink: return 0.045
+        case .talk: return 0.07
+        case .nod: return 0.20
+        case .brush,.wave: return 0.13
+        case .breathe: return 0.18
+        }
+    }
     func detect() {
-        clearPreview()
-        do {
-            let regions = try LocalVision.suggest(scene.image,action:config.action)
-            if regions.isEmpty { message = "未识别到可靠区域，请手动点击图片定位。" }
-            else { config.regions = Array(regions.prefix(8)); selected = 0; message = "已找到 \(config.regions.count) 个候选区域，请检查位置。" }
-        } catch { message = "自动识别失败，请手动定位：\(error.localizedDescription)" }
+        clearPreview(); live = false; locating = true
+        let data = scene.image, action = config.action
+        Task {
+            let result = await Task.detached { Result { try LocalVision.suggest(data,action:action) } }.value
+            locating = false
+            guard config.action == action else { return }
+            switch result {
+            case .success(let regions):
+                if regions.isEmpty { message = "未找到可信部位。直接点击图片即可，不必继续识别。" }
+                else { config.regions = Array(regions.prefix(8)); selected = 0; message = "找到 \(config.regions.count) 个候选部位，请确认位置。" }
+            case .failure: message = "识别失败，直接点击图片定位即可。"
+            }
+        }
     }
     func clearPreview() {
         player?.pause(); player = nil
@@ -658,7 +706,7 @@ struct AnimationWorkbench: View {
         previewFile = nil
     }
     func generate() {
-        clearPreview()
+        clearPreview(); live = false
         var shot = scene
         shot.animation = config; shot.duration = duration; shot.motion = .still; shot.fade = false; shot.sway = false
         shot.english = ""; shot.chinese = ""; shot.effect = nil; shot.sparkle = false
@@ -675,5 +723,35 @@ struct AnimationWorkbench: View {
                 await MainActor.run { busy = false; message = error is CancellationError ? "已取消" : Renderer.diagnostic(error) }
             }
         }
+    }
+}
+
+
+// Low resolution live preview, using the same warp engine as the final render.
+struct LiveMotionPreview: View {
+    let image: CGImage
+    let config: LocalAnimation
+    let duration: Double
+    @State private var frame: CGImage?
+    var body: some View {
+        Group {
+            if let frame { Image(decorative: frame,scale:1).resizable().scaledToFit() }
+            else { Image(decorative:image,scale:1).resizable().scaledToFit() }
+        }.task(id: previewKey) {
+            let source = CIImage(cgImage:image)
+            let scale = min(1,480/max(source.extent.width,source.extent.height))
+            let small = source.transformed(by:CGAffineTransform(scaleX:scale,y:scale))
+            let ctx = CIContext()
+            guard let reduced = ctx.createCGImage(small,from:small.extent) else { return }
+            let engine = LocalAnimationEngine(image:reduced,animation:config)
+            let start = Date()
+            while !Task.isCancelled {
+                frame = engine.frame(seconds:Date().timeIntervalSince(start).truncatingRemainder(dividingBy:max(0.1,duration)))
+                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { break }
+            }
+        }
+    }
+    var previewKey: String {
+        String(describing:config.action) + String(describing:config.intensity) + String(describing:config.regions) + String(duration)
     }
 }
