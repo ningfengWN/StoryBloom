@@ -2282,7 +2282,7 @@ struct ProductionWorkbench: View {
     }
     func saveMovieCopy(_ source:URL) {
         let panel=NSSavePanel(); panel.allowedContentTypes=[.mpeg4Movie]; panel.nameFieldStringValue=source.lastPathComponent
-        guard panel.runModal()==.OK, let target=panel.url, target != source else { return }
+        guard panel.runModal() == .OK, let target=panel.url, target != source else { return }
         do {
             let fm=FileManager.default
             if fm.fileExists(atPath:target.path) {
@@ -2301,7 +2301,7 @@ struct ProductionWorkbench: View {
         panel.allowedContentTypes=[.mpeg4Movie]
         panel.nameFieldStringValue="StoryBloom-"+DateFormatter.localizedString(from:Date(),dateStyle:.short,timeStyle:.short).replacingOccurrences(of:"/",with:"-").replacingOccurrences(of:":",with:"-")+".mp4"
         panel.directoryURL=FileManager.default.urls(for:.moviesDirectory,in:.userDomainMask).first
-        guard panel.runModal()==.OK,let url=panel.url else { message="已取消保存，分镜仍保留"; return }
+        guard panel.runModal() == .OK,let url=panel.url else { message="已取消保存，分镜仍保留"; return }
         cleanMovie()
         let scenes=ordered
         startedAt=Date(); busy=true; previewProgress=0; message="正在合成并保存视频…"
@@ -2516,7 +2516,7 @@ struct BloomAssetsPane: View {
     private func reload() { members=BloomCastStore.read() }
     private func add() {
         let p=NSOpenPanel(); p.allowedContentTypes=[.image]; p.allowsMultipleSelection=true
-        guard p.runModal()==.OK else { return }
+        guard p.runModal() == .OK else { return }
         do {
             try FileManager.default.createDirectory(at:BloomCastStore.folder,withIntermediateDirectories:true)
             for url in p.urls { try FileManager.default.copyItem(at:url,to:BloomCastStore.folder.appendingPathComponent(UUID().uuidString+"-"+url.lastPathComponent)) }
@@ -2658,7 +2658,7 @@ private struct BloomStoragePane: View {
     private func clear() {
         let alert=NSAlert(); alert.messageText="清理动画缓存？"; alert.informativeText="已保存的作品及角色素材不会删除，但缓存动画需要重新生成。"
         alert.addButton(withTitle:"清理"); alert.addButton(withTitle:"取消")
-        guard alert.runModal()==.alertFirstButtonReturn else { return }
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
         var errors=0
         for url in BloomDisk.cacheFiles() { do { try FileManager.default.removeItem(at:url) } catch { errors+=1 } }
         refresh(); message=errors==0 ? "缓存清理完成" : "\(errors) 个缓存文件未能删除"
@@ -2788,7 +2788,7 @@ private struct BloomRecoveryPane:View {
         do {
             let clip=try decode(url)
             let panel=NSSavePanel(); panel.allowedContentTypes=[.mpeg4Movie]; panel.nameFieldStringValue="Recovered-"+String(url.lastPathComponent.prefix(12))+".mp4"
-            guard panel.runModal()==.OK,let target=panel.url else { return }
+            guard panel.runModal() == .OK,let target=panel.url else { return }
             try clip.video.write(to:target,options:.atomic)
             NSWorkspace.shared.activateFileViewerSelecting([target]); message="已保存："+target.path
         } catch { message=error.localizedDescription }
