@@ -1271,6 +1271,7 @@ struct CloudKeyframeView: View {
     @AppStorage("storybloom.brushHand") private var hand = "right"
     @AppStorage("storybloom.motionScale") private var motionScale = "small"
     @State private var semanticModel = "gpt-4o-mini"
+    @State private var repairLimit = 2
     @State private var highResolution = false
     @State private var independent = false
     @State private var loop = true
@@ -1367,6 +1368,10 @@ struct CloudKeyframeView: View {
                                 Button("AI 检查动作连续性",action: semanticReview).disabled(busy || result.isEmpty || key.isEmpty)
                             }
                             Text("语义审查使用 Responses 权限，另行计费。").font(.caption).foregroundStyle(.secondary)
+                            if independent && result.count == count {
+                                Stepper("自动修复最多 \(repairLimit) 帧",value:$repairLimit,in:1...3).disabled(busy)
+                                Button("AI 自动审查并修复",action:autoRepair).disabled(busy || key.isEmpty)
+                            }
                             if warnings.isEmpty { Text("未发现明显尺寸或整体画面差异异常。仍需观看动作效果。").font(.caption) }
                             ForEach(warnings,id:\.self) { item in Text(item).font(.caption).foregroundStyle(.orange) }
                         }
@@ -1436,6 +1441,74 @@ struct CloudKeyframeView: View {
             } catch { message=Task.isCancelled ? "已取消" : error.localizedDescription }
         }
     }
+    func autoRepair() {
+        guard independent, result.count == count else { return }
+        let limit=repairLimit, k=key, sm=semanticModel, im=imageModelName, l=layout, fmt=outputFormat,q=compression, base=common, plan=beats, cyclic=loop
+        let alert=NSAlert(); alert.messageText="自动审查和修复关键帧？"
+        alert.informativeText="最多两次 Responses 审查，以及 \(limit) 次付费图像重绘。仅修复高置信度的问题帧，失败时保留原帧。"
+        alert.addButton(withTitle:"确认"); alert.addButton(withTitle:"取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let original=result
+        busy=true; message="正在寻找换手、镜像及异常关键帧…"
+        task=Task {
+            defer { busy=false }
+            do {
+                let instructions="Inspect this ordered sequence. \(base). Identify ONLY clear errors in intermediate poses: hand switching, mirroring, prop changes, impossible limbs, identity drift or discontinuity. Return JSON {\"findings\":[{\"frame\":4,\"reason\":\"中文原因\",\"instruction\":\"English correction\",\"confidence\":0.9}]}. Frame is 1-based; confidence 0 to 1. Return an empty findings array if uncertain. Do not flag normal intended movement."
+                let review=try await StoryTextAPI.request(key:k,model:sm,prompt:instructions,images:original)
+                try Task.checkCancellation()
+                let findings=try JSONDecoder().decode(FrameRepairReview.self,from:review).findings
+                var seen=Set<Int>()
+                let candidates=Array(findings.sorted{$0.confidence>$1.confidence}.filter { item in
+                    item.confidence>=0.8 && item.frame>=2 && item.frame<=original.count-(cyclic ? 1:0) && seen.insert(item.frame).inserted
+                }.prefix(limit))
+                if candidates.isEmpty { warnings=FrameQualityCheck.inspect(result,loop:cyclic); message="没有发现需要自动重绘的高置信度异常中间帧。"; return }
+                var attempts=0
+                var notes:[String]=[]
+                for item in candidates {
+                    try Task.checkCancellation()
+                    let i=item.frame-1
+                    let before=result[i]
+                    guard let ref=Self.jpeg(result[i-1]) else { notes.append("第 \(item.frame) 帧参考图不可用"); continue }
+                    let correction="\(base)\nSingle square animation keyframe. Pose: \(plan[i]). Fix: \(item.instruction). Preserve the preceding reference composition, characters, handedness and props. Make only the intended small pose adjustment."
+                    message="自动修复第 \(item.frame) 帧：\(item.reason)"
+                    attempts+=1
+                    do {
+                        let (data,u,d)=try await CloudKeyframeAPI.generate(key:k,model:im,prompt:correction,layout:l,highResolution:false,reference:ref,outputFormat:fmt,compression:q,singleFrame:true)
+                        bytes += u+d; try Task.checkCancellation()
+                        guard let src=CGImageSourceCreateWithData(data as CFData,nil),let cg=CGImageSourceCreateImageAtIndex(src,0,nil),let prev=CGImageSourceCreateWithData(before as CFData,nil),let old=CGImageSourceCreateImageAtIndex(prev,0,nil),cg.width==old.width,cg.height==old.height else { throw RenderError(message:"重绘尺寸不一致") }
+                        let png=RIFEStudioEngine.png(cg)
+                        guard !png.isEmpty else { throw RenderError(message:"无法转换图片") }
+                        result[i]=png
+                        notes.append("第 \(item.frame) 帧已重绘，待复核")
+                    } catch {
+                        if Task.isCancelled { throw CancellationError() }
+                        notes.append("第 \(item.frame) 帧保留原图：\(error.localizedDescription)")
+                    }
+                }
+                if attempts>0 {
+                    message="正在复核修复结果…"
+                    do {
+                        let final=try await StoryTextAPI.request(key:k,model:sm,prompt:instructions,images:result)
+                        try Task.checkCancellation()
+                        let finalFindings=try JSONDecoder().decode(FrameRepairReview.self,from:final).findings
+                        let bad=Set(finalFindings.filter{$0.confidence>=0.8}.map{$0.frame})
+                        for item in candidates where bad.contains(item.frame) { result[item.frame-1]=original[item.frame-1]; notes.append("第 \(item.frame) 帧复核仍异常，已恢复原帧") }
+                        notes += finalFindings.map { "复核第 \($0.frame) 帧：\($0.reason)" }
+                    } catch {
+                        result=original
+                        if Task.isCancelled { throw CancellationError() }
+                        notes.append("复核失败，保守恢复原序列：\(error.localizedDescription)")
+                    }
+                }
+                warnings=FrameQualityCheck.inspect(result,loop:cyclic)+notes
+                message="自动修复结束，尝试 \(attempts) 次图像重绘。请预览确认。"
+            } catch {
+                result=original
+                message=Task.isCancelled ? "已取消，恢复原序列" : error.localizedDescription
+            }
+        }
+    }
+    var imageModelName:String { model }
     func invalidate() { if !busy { result=[]; warnings=[] } }
     func chooseReference() {
         let p=NSOpenPanel(); p.allowedContentTypes=[.image]
@@ -1542,6 +1615,10 @@ enum StoryKeychain {
     static func remove() { SecItemDelete(query as CFDictionary) }
 }
 struct SemanticWarnings: Decodable { let warnings:[String] }
+struct FrameRepairReview: Decodable {
+    struct Finding: Decodable { let frame:Int; let reason:String; let instruction:String; let confidence:Double }
+    let findings:[Finding]
+}
 enum StoryTextAPI {
     static func request(key:String,model:String,prompt:String,images:[Data]=[]) async throws ->Data {
         guard key.trimmingCharacters(in:.whitespacesAndNewlines).hasPrefix("sk-") else { throw RenderError(message:"请输入有效 API Key") }
@@ -1648,6 +1725,7 @@ struct ProductionWorkbench: View {
                         HStack { Button("角色参考图") { pickReference() }; Text(referenceName).lineLimit(1).font(.caption) }
                         Button("AI 规划双语分镜",action:makePlan).disabled(key.isEmpty || story.isEmpty)
                         Button("导入分镜 JSON",action:importPlan)
+                        Button("保存分镜计划 JSON",action:savePlan).disabled(plan.isEmpty)
                         Divider()
                         Stepper("本轮最多图片请求：\(maxRequests)",value:$maxRequests,in:1...60)
                         TextField("每次图片预估费用（美元，可选）",text:$perRequestCost)
@@ -1710,6 +1788,11 @@ struct ProductionWorkbench: View {
     func importPlan() {
         let p=NSOpenPanel(); p.allowedContentTypes=[.json]
         if p.runModal() == .OK,let url=p.url { do { try installPlan(Data(contentsOf:url)) } catch { message=error.localizedDescription } }
+    }
+    func savePlan() {
+        let p=NSSavePanel(); p.allowedContentTypes=[.json]; p.nameFieldStringValue="StoryBloom-分镜计划.json"
+        guard p.runModal() == .OK,let url=p.url else { return }
+        do { let encoder=JSONEncoder(); encoder.outputFormatting=[.prettyPrinted,.sortedKeys]; try encoder.encode(ProductionPlan(shots:plan)).write(to:url,options:.atomic); message="分镜计划已保存，可重新导入并复用缓存" } catch { message=error.localizedDescription }
     }
     func makePlan() {
         let k=key,m=textModel,storyText=story,n=desired,c=character
