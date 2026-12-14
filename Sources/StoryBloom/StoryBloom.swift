@@ -4,6 +4,7 @@ import AVFoundation
 import UniformTypeIdentifiers
 import CoreVideo
 import AudioToolbox
+import AVKit
 
 struct Scene: Identifiable, Codable, Sendable {
     var id = UUID()
@@ -14,6 +15,10 @@ struct Scene: Identifiable, Codable, Sendable {
     var duration: Double = 5
     var motion: Motion = .zoomIn
     var sparkle = false
+    var voiceOverride: String? = nil
+    var fade: Bool? = nil
+    var effect: String? = nil
+    var sway: Bool? = nil
 }
 enum Motion: String, Codable, CaseIterable, Identifiable, Sendable {
     case still = "静止", zoomIn = "缓慢推进", zoomOut = "缓慢拉远", pan = "横向移动"
@@ -55,6 +60,9 @@ struct Studio: View {
     @State private var progress = 0.0
     @State private var start = Date()
     @State private var previewPlayer: AVPlayer?
+    @State private var renderTask: Task<Void, Never>?
+    @State private var previewURL: URL?
+    @State private var showPreview = false
     @State private var synthesizer = AVSpeechSynthesizer()
     var index: Int? { scenes.firstIndex { $0.id == selection } }
     var body: some View {
@@ -63,6 +71,8 @@ struct Studio: View {
                 Image(systemName: "book.closed.fill").foregroundStyle(.pink).font(.title)
                 VStack(alignment: .leading) { Text("StoryBloom 绘本动画工坊").font(.title2.bold()); Text("儿童英语 · 动态绘本 · 本地制作").font(.caption).foregroundStyle(.secondary) }
                 Spacer()
+                Button("示例绘本", action: loadDemo).disabled(exporting)
+                Button("完整预览", action: fullPreview).disabled(scenes.isEmpty || exporting)
                 Button("导入图片", action: addImages).disabled(exporting)
                 Button("打开项目", action: openProject).disabled(exporting)
                 Button("保存项目", action: saveProject).disabled(scenes.isEmpty || exporting)
@@ -109,6 +119,12 @@ struct Studio: View {
                             Text("时长：\(scenes[i].duration, specifier: "%.1f") 秒"); Slider(value: $scenes[i].duration, in: 2...20, step: 0.5)
                             Picker("镜头效果", selection: $scenes[i].motion) { ForEach(Motion.allCases) { Text($0.rawValue).tag($0) } }
                             Toggle("星光闪烁", isOn: $scenes[i].sparkle)
+                            TextField("角色语音（留空使用全局）", text: Binding(get: { scenes[i].voiceOverride ?? "" }, set: { scenes[i].voiceOverride = $0 }))
+                            Picker("动态特效", selection: Binding(get: { scenes[i].effect ?? "" }, set: { scenes[i].effect = $0 })) {
+                                Text("无").tag(""); Text("泡泡").tag("bubble"); Text("水滴").tag("water"); Text("爱心").tag("heart")
+                            }
+                            Toggle("淡入淡出", isOn: Binding(get: { scenes[i].fade ?? false }, set: { scenes[i].fade = $0 }))
+                            Toggle("整图轻摆", isOn: Binding(get: { scenes[i].sway ?? false }, set: { scenes[i].sway = $0 }))
                         }
                         Divider(); Text("全局导出").font(.headline)
                         Toggle("自动英文配音", isOn: $speech)
@@ -118,15 +134,88 @@ struct Studio: View {
                     }.padding(20).disabled(exporting)
                 }.frame(minWidth: 270, idealWidth: 300, maxWidth: 360)
             }
-            Divider(); HStack { if exporting { ProgressView(value: progress).frame(width: 180) }; Text(status).font(.caption); Spacer() }.padding(12)
+            Divider()
+            ScrollView(.horizontal) {
+                HStack(spacing: 5) {
+                    ForEach(scenes) { scene in
+                        Button { selection = scene.id } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(scene.name).lineLimit(1)
+                                Text("\(scene.duration, specifier: "%.1f")s").font(.caption)
+                            }.frame(width: max(64, min(300, scene.duration * 22)), alignment: .leading).padding(8)
+                             .background(selection == scene.id ? Color.pink.opacity(0.3) : Color.secondary.opacity(0.12)).cornerRadius(5)
+                        }.buttonStyle(.plain)
+                    }
+                }.padding(8)
+            }.frame(height: 65).disabled(exporting)
+            Divider(); HStack { if exporting { ProgressView(value: progress).frame(width: 180); Button("取消") { renderTask?.cancel(); status = "正在取消…" } }; Text(status).font(.caption).textSelection(.enabled); Spacer() }.padding(12)
         }.onChange(of: selection) { _ in playing = false }
+        .sheet(isPresented: $showPreview, onDismiss: {
+            previewPlayer?.pause(); previewPlayer = nil
+            if let url = previewURL { try? FileManager.default.removeItem(at: url) }
+            previewURL = nil
+        }) {
+            VStack {
+                if let player = previewPlayer { VideoPlayer(player: player).frame(minWidth: 360, minHeight: 540) }
+                Button("关闭预览") { showPreview = false }
+            }.padding()
+        }
     }
     func addImages() { let p = NSOpenPanel(); p.allowedContentTypes = [.image]; p.allowsMultipleSelection = true; if p.runModal() == .OK { for url in p.urls { if let d = try? Data(contentsOf: url), NSImage(data: d) != nil { scenes.append(Scene(image: d, name: url.deletingPathExtension().lastPathComponent)) } }; selection = scenes.last?.id; status = "已导入 \(scenes.count) 个分镜" } }
     func move(_ delta: Int) { guard let i = index, scenes.indices.contains(i+delta) else { return }; scenes.swapAt(i,i+delta) }
     func remove() { guard let i = index else { return }; scenes.remove(at: i); selection = scenes.first?.id }
     func saveProject() { let p = NSSavePanel(); p.nameFieldStringValue = "绘本.storybloom"; if p.runModal() == .OK, let url = p.url { do { try JSONEncoder().encode(Project(scenes: scenes, voice: voice, speech: speech)).write(to: url, options: .atomic); status = "项目已保存" } catch { status = error.localizedDescription } } }
     func openProject() { let p = NSOpenPanel(); if p.runModal() == .OK, let url = p.url { do { let project = try JSONDecoder().decode(Project.self, from: Data(contentsOf: url)); scenes = project.scenes; voice = project.voice; speech = project.speech; selection = scenes.first?.id; status = "项目已打开" } catch { status = error.localizedDescription } } }
-    func export() { let p = NSSavePanel(); p.allowedContentTypes = [.mpeg4Movie]; p.nameFieldStringValue = "StoryBloom.mp4"; guard p.runModal() == .OK, let url = p.url else { return }; let copy = scenes, v = voice, s = speech; exporting = true; progress = 0; status = "正在本地渲染…"; Task.detached { do { try await Renderer.run(copy, voice: v, speech: s, output: url) { value in DispatchQueue.main.async { progress = value } }; await MainActor.run { exporting = false; progress = 1; status = "导出完成：\(url.path)"; NSWorkspace.shared.activateFileViewerSelecting([url]) } } catch { await MainActor.run { exporting = false; status = "导出失败：\(Renderer.diagnostic(error))"; print(status) } } } }
+    func loadDemo() {
+        if !scenes.isEmpty {
+            let alert = NSAlert(); alert.messageText = "用示例替换当前分镜？"; alert.informativeText = "请先保存需要保留的项目。"; alert.addButton(withTitle: "替换"); alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        let rows = [("起床","Good morning!","早上好！","☀️"),("洗手间","Let's brush our teeth!","我们一起刷牙吧！","🪥"),("挤牙膏","Put toothpaste on the toothbrush.","把牙膏挤到牙刷上。","🪥"),("刷牙","Brush, brush, brush!","刷呀刷呀刷！","🫧"),("漱口","Rinse your mouth.","漱漱口。","💧"),("完成","Look! Clean teeth!","看！牙齿真干净！","✨")]
+        scenes = rows.enumerated().compactMap { i, row in
+            let image = NSImage(size: NSSize(width: 540, height: 960))
+            image.lockFocus()
+            NSColor(calibratedHue: CGFloat(i) * 0.11, saturation: 0.16, brightness: 1, alpha: 1).setFill()
+            NSBezierPath(rect: NSRect(x: 0, y: 0, width: 540, height: 960)).fill()
+            let emoji = row.3 as NSString
+            emoji.draw(at: NSPoint(x: 155, y: 420), withAttributes: [.font: NSFont.systemFont(ofSize: 210)])
+            image.unlockFocus()
+            guard let data = image.tiffRepresentation else { return nil }
+            var scene = Scene(image: data, name: row.0, english: row.1, chinese: row.2, duration: 5)
+            scene.motion = i % 2 == 0 ? .zoomIn : .pan
+            scene.fade = true; scene.sparkle = i == 5
+            scene.effect = i == 3 ? "bubble" : i == 4 ? "water" : nil
+            return scene
+        }
+        selection = scenes.first?.id; status = "已载入六幕示例（示意图）"
+    }
+    func fullPreview() {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        render(to: url, preview: true)
+    }
+    func export() {
+        let p = NSSavePanel(); p.allowedContentTypes = [.mpeg4Movie]; p.nameFieldStringValue = "StoryBloom.mp4"
+        guard p.runModal() == .OK, let url = p.url else { return }
+        render(to: url, preview: false)
+    }
+    func render(to url: URL, preview: Bool) {
+        let copy = scenes, v = voice, speechEnabled = speech
+        exporting = true; playing = false; progress = 0; status = preview ? "正在生成完整预览…" : "正在本地渲染…"
+        renderTask = Task.detached {
+            do {
+                try await Renderer.run(copy, voice: v, speech: speechEnabled, output: url) { value in DispatchQueue.main.async { progress = value } }
+                await MainActor.run {
+                    exporting = false; progress = 1; renderTask = nil
+                    if preview {
+                        previewURL = url; let player = AVPlayer(url: url); previewPlayer = player; showPreview = true; player.play(); status = "完整预览已生成"
+                    } else { status = "导出完成：\(url.path)"; NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                }
+            } catch {
+                if preview { try? FileManager.default.removeItem(at: url) }
+                await MainActor.run { exporting = false; renderTask = nil; status = error is CancellationError ? "已取消" : "导出失败：\(Renderer.diagnostic(error))"; print(status) }
+            }
+        }
+    }
 }
 
 struct RenderError: LocalizedError { let message: String; var errorDescription: String? { message } }
@@ -139,10 +228,11 @@ enum Renderer {
         defer { try? fm.removeItem(at: dir) }
         var lengths = [Int](), audio = [URL?]()
         for (i, scene) in scenes.enumerated() {
+            try Task.checkCancellation()
             var duration = scene.duration; var file: URL? = nil
             if speech && !scene.english.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let u = dir.appendingPathComponent("speech-\(i).aiff")
-                let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/say"); p.arguments = ["-v", voice, "-r", "145", "-o", u.path, "--", scene.english]; try p.run(); p.waitUntilExit()
+                let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/say"); p.arguments = ["-v", (scene.voiceOverride?.isEmpty == false ? scene.voiceOverride! : voice), "-r", "145", "-o", u.path, "--", scene.english]; try p.run(); p.waitUntilExit()
                 guard p.terminationStatus == 0 else { throw RenderError(message: "系统配音失败，请检查语音名称：\(voice)") }
                 let asset = AVURLAsset(url: u); let d = try await asset.load(.duration).seconds
                 if d.isFinite { duration = max(duration, d + 0.6) }; file = u
@@ -161,6 +251,7 @@ enum Renderer {
         for (i, scene) in scenes.enumerated() {
             guard let im = NSImage(data: scene.image), let cg = im.cgImage(forProposedRect: nil, context: nil, hints: nil) else { throw RenderError(message: "图片无法读取：\(scene.name)") }
             for n in 0..<lengths[i] {
+                try Task.checkCancellation()
                 while !input.isReadyForMoreMediaData { if writer.status == .failed || writer.status == .cancelled { throw writer.error ?? RenderError(message: "编码中断") }; try await Task.sleep(nanoseconds: 5_000_000) }
                 try autoreleasepool {
                     var pixel: CVPixelBuffer?; guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixel) == kCVReturnSuccess, let pixel else { throw RenderError(message: "内存不足") }
@@ -171,7 +262,7 @@ enum Renderer {
                     let zoom: CGFloat = scene.motion == .zoomIn ? 1+0.08*p : scene.motion == .zoomOut ? 1.08-0.08*p : scene.motion == .pan ? 1.12 : 1
                     let scale = max(w/CGFloat(cg.width),h/CGFloat(cg.height))*zoom
                     let iw = CGFloat(cg.width)*scale, ih = CGFloat(cg.height)*scale
-                    let x = (w-iw)/2 + (scene.motion == .pan ? (p-0.5)*w*0.09 : 0)
+                    let x = (w-iw)/2 + (scene.motion == .pan ? (p-0.5)*w*0.09 : 0) + (scene.sway == true ? sin(p*2*CGFloat.pi)*w*0.008 : 0)
                     c.draw(cg, in: CGRect(x:x,y:(h-ih)/2,width:iw,height:ih))
                     NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(cgContext: c, flipped: false)
                     if scene.sparkle {
@@ -186,7 +277,25 @@ enum Renderer {
                         let boxWidth = w-100; let bounds = text.boundingRect(with: CGSize(width:boxWidth-50,height:h*0.45),options:[.usesLineFragmentOrigin,.usesFontLeading]); let bh = min(h*0.45,ceil(bounds.height)+48)
                         c.setFillColor(CGColor(gray:0,alpha:0.68)); c.fill(CGRect(x:50,y:h*0.06,width:boxWidth,height:bh)); text.draw(with:CGRect(x:75,y:h*0.06+24,width:boxWidth-50,height:bh-48),options:[.usesLineFragmentOrigin,.usesFontLeading])
                     }
+                    if let effect = scene.effect, !effect.isEmpty {
+                        for j in 0..<7 {
+                            let phase = (p + CGFloat(j)/7).truncatingRemainder(dividingBy: 1)
+                            let px = w*(0.10 + CGFloat((j*37)%80)/100)
+                            let py = h*(0.15 + 0.68*phase)
+                            if effect == "heart" {
+                                ("♥" as NSString).draw(at: CGPoint(x:px,y:py), withAttributes: [.font:NSFont.systemFont(ofSize:48), .foregroundColor:NSColor.systemPink.withAlphaComponent(0.65)])
+                            } else {
+                                c.setStrokeColor(NSColor.systemCyan.withAlphaComponent(0.65).cgColor); c.setLineWidth(4)
+                                let size: CGFloat = effect == "water" ? 22 : 50
+                                c.strokeEllipse(in: CGRect(x:px,y:py,width:size,height:size))
+                            }
+                        }
+                    }
                     NSGraphicsContext.restoreGraphicsState()
+                    if scene.fade == true {
+                        let alpha = max(0, 1 - min(p, 1-p)*12)
+                        c.setFillColor(CGColor(gray:0,alpha:alpha)); c.fill(CGRect(x:0,y:0,width:w,height:h))
+                    }
                     guard adaptor.append(pixel, withPresentationTime: CMTime(value:Int64(frame),timescale:fps)) else { throw writer.error ?? RenderError(message: "写入视频帧失败") }
                 }
                 frame += 1; if frame % 15 == 0 { progress(0.85*Double(frame)/Double(total)) }
@@ -294,6 +403,7 @@ enum Renderer {
             if w.status == .writing { w.cancelWriting() }
         }
         while !vd || !ad {
+            try Task.checkCancellation()
             if w.status == .failed || w.status == .cancelled {
                 throw RenderError(message: "MP4 写入失败：\(w.error.map { diagnostic($0) } ?? "unknown")")
             }
