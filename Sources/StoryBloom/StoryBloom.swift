@@ -1710,6 +1710,25 @@ struct ProductionWorkbench: View {
             Text("StoryBloom · AI 故事工厂").font(.title2.bold())
             Text("故事 → 双语分镜 → 云端动作关键帧 → 本地 RIFE → 完整绘本").foregroundStyle(.secondary)
             HStack(alignment:.top,spacing:18) {
+                settingsPane
+                queuePane
+            }
+            Text(message).font(.caption).textSelection(.enabled)
+            HStack {
+                Button("关闭") { task?.cancel(); dismiss() }
+                Spacer()
+                Button("批量生成 / 继续",action:produce).buttonStyle(.borderedProminent).disabled(busy || plan.isEmpty || ordered.count==plan.count || key.isEmpty || rife.isEmpty || ffmpeg.isEmpty)
+                Button("完整成片预览",action:preview).disabled(busy || ordered.isEmpty)
+                Button("导入已完成分镜") { apply(ordered); dismiss() }.disabled(busy || ordered.isEmpty)
+            }
+        }.padding(20).frame(width:860,height:700)
+        .onAppear { if ffmpeg.isEmpty { ffmpeg=RIFEStudioEngine.locateFFmpeg() } }
+        .onDisappear { task?.cancel(); cleanMovie() }
+        .sheet(isPresented:$showMovie,onDismiss:cleanMovie) {
+            VStack { if let player { VideoPlayer(player:player).frame(width:400,height:560) }; Button("关闭") { showMovie=false } }.padding()
+        }
+    }
+    private var settingsPane: some View {
                 ScrollView {
                     VStack(alignment:.leading,spacing:10) {
                         SecureField("OpenAI API Key",text:$key)
@@ -1739,41 +1758,23 @@ struct ProductionWorkbench: View {
                         Button("查找 FFmpeg") { ffmpeg=RIFEStudioEngine.locateFFmpeg() }
                     }.disabled(busy)
                 }.frame(width:360,height:520)
+    }
+
+    private var queuePane: some View {
                 VStack(alignment:.leading) {
                     Text("分镜队列 · \(generated.count)/\(plan.count)").font(.headline)
                     ScrollView {
                         LazyVStack(alignment:.leading,spacing:8) {
-                            ForEach(plan.indices,id:\.self) { i in
-                                let shot=plan[i]
-                                VStack(alignment:.leading,spacing:3) {
-                                    HStack { Text("\(i+1). \(shot.title)").font(.headline); Spacer(); Text(generated[shot.id] == nil ? "待生成" : "已完成").font(.caption) }
-                                    Text(shot.visual).font(.caption)
-                                    Text(shot.english+" / "+shot.chinese).font(.caption).foregroundStyle(.secondary)
-                                    Text("\(shot.seconds,specifier:"%.1f")秒 · "+shot.action).font(.caption)
-                                    if let scene=generated[shot.id],let im=NSImage(data:scene.image) { Image(nsImage:im).resizable().scaledToFit().frame(height:80) }
-                                }.padding(8).background(Color.secondary.opacity(0.08)).cornerRadius(8)
+                            ForEach(Array(plan.enumerated()), id: \.element.id) { entry in
+                                ProductionShotRow(number: entry.offset + 1, shot: entry.element, scene: generated[entry.element.id])
                             }
                         }
                     }.frame(height:440)
                     Text("本轮图片请求 \(calls)/\(maxRequests) · 已统计成功请求正文 \(Double(bytes)/1_000_000,specifier:"%.2f") MB").font(.caption)
                     if busy { ProgressView(); Button("取消当前任务") { task?.cancel() } }
                 }.frame(width:440)
-            }
-            Text(message).font(.caption).textSelection(.enabled)
-            HStack {
-                Button("关闭") { task?.cancel(); dismiss() }
-                Spacer()
-                Button("批量生成 / 继续",action:produce).buttonStyle(.borderedProminent).disabled(busy || plan.isEmpty || ordered.count==plan.count || key.isEmpty || rife.isEmpty || ffmpeg.isEmpty)
-                Button("完整成片预览",action:preview).disabled(busy || ordered.isEmpty)
-                Button("导入已完成分镜") { apply(ordered); dismiss() }.disabled(busy || ordered.isEmpty)
-            }
-        }.padding(20).frame(width:860,height:700)
-        .onAppear { if ffmpeg.isEmpty { ffmpeg=RIFEStudioEngine.locateFFmpeg() } }
-        .onDisappear { task?.cancel(); cleanMovie() }
-        .sheet(isPresented:$showMovie,onDismiss:cleanMovie) {
-            VStack { if let player { VideoPlayer(player:player).frame(width:400,height:560) }; Button("关闭") { showMovie=false } }.padding()
-        }
     }
+
     func pickReference() {
         let p=NSOpenPanel(); p.allowedContentTypes=[.image]
         guard p.runModal() == .OK,let url=p.url,let data=try? Data(contentsOf:url),let src=CGImageSourceCreateWithData(data as CFData,nil),let cg=CGImageSourceCreateThumbnailAtIndex(src,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:1024,kCGImageSourceCreateThumbnailWithTransform:true] as CFDictionary) else { return }
@@ -1865,5 +1866,38 @@ struct ProductionWorkbench: View {
                 await MainActor.run { busy=false; message=error is CancellationError ? "已取消" : Renderer.diagnostic(error) }
             }
         }
+    }
+}
+
+
+private struct ProductionShotRow: View {
+    let number: Int
+    let shot: ProductionShot
+    let scene: Scene?
+
+    private var bilingualText: String {
+        "\(shot.english) / \(shot.chinese)"
+    }
+    private var durationText: String {
+        let seconds = String(format: "%.1f", shot.seconds)
+        return "\(seconds)秒 · \(shot.action)"
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text("\(number). \(shot.title)").font(.headline)
+                Spacer()
+                Text(scene == nil ? "待生成" : "已完成").font(.caption)
+            }
+            Text(verbatim: shot.visual).font(.caption)
+            Text(verbatim: bilingualText).font(.caption).foregroundColor(.secondary)
+            Text(verbatim: durationText).font(.caption)
+            if let scene, let image = NSImage(data: scene.image) {
+                Image(nsImage: image).resizable().scaledToFit().frame(height: 80)
+            }
+        }
+        .padding(8)
+        .background(Color.secondary.opacity(0.08))
+        .cornerRadius(8)
     }
 }
