@@ -3,6 +3,7 @@ import AppKit
 import AVFoundation
 import UniformTypeIdentifiers
 import CoreVideo
+import AudioToolbox
 
 struct Scene: Identifiable, Codable, Sendable {
     var id = UUID()
@@ -125,7 +126,7 @@ struct Studio: View {
     func remove() { guard let i = index else { return }; scenes.remove(at: i); selection = scenes.first?.id }
     func saveProject() { let p = NSSavePanel(); p.nameFieldStringValue = "绘本.storybloom"; if p.runModal() == .OK, let url = p.url { do { try JSONEncoder().encode(Project(scenes: scenes, voice: voice, speech: speech)).write(to: url, options: .atomic); status = "项目已保存" } catch { status = error.localizedDescription } } }
     func openProject() { let p = NSOpenPanel(); if p.runModal() == .OK, let url = p.url { do { let project = try JSONDecoder().decode(Project.self, from: Data(contentsOf: url)); scenes = project.scenes; voice = project.voice; speech = project.speech; selection = scenes.first?.id; status = "项目已打开" } catch { status = error.localizedDescription } } }
-    func export() { let p = NSSavePanel(); p.allowedContentTypes = [.mpeg4Movie]; p.nameFieldStringValue = "StoryBloom.mp4"; guard p.runModal() == .OK, let url = p.url else { return }; let copy = scenes, v = voice, s = speech; exporting = true; progress = 0; status = "正在本地渲染…"; Task.detached { do { try await Renderer.run(copy, voice: v, speech: s, output: url) { value in DispatchQueue.main.async { progress = value } }; await MainActor.run { exporting = false; progress = 1; status = "导出完成：\(url.path)"; NSWorkspace.shared.activateFileViewerSelecting([url]) } } catch { await MainActor.run { exporting = false; status = "导出失败：\(error.localizedDescription)" } } } }
+    func export() { let p = NSSavePanel(); p.allowedContentTypes = [.mpeg4Movie]; p.nameFieldStringValue = "StoryBloom.mp4"; guard p.runModal() == .OK, let url = p.url else { return }; let copy = scenes, v = voice, s = speech; exporting = true; progress = 0; status = "正在本地渲染…"; Task.detached { do { try await Renderer.run(copy, voice: v, speech: s, output: url) { value in DispatchQueue.main.async { progress = value } }; await MainActor.run { exporting = false; progress = 1; status = "导出完成：\(url.path)"; NSWorkspace.shared.activateFileViewerSelecting([url]) } } catch { await MainActor.run { exporting = false; status = "导出失败：\(Renderer.diagnostic(error))"; print(status) } } } }
 }
 
 struct RenderError: LocalizedError { let message: String; var errorDescription: String? { message } }
@@ -192,15 +193,138 @@ enum Renderer {
             }
         }
         writer.endSession(atSourceTime: CMTime(value:Int64(total),timescale:fps)); input.markAsFinished(); await writer.finishWriting(); guard writer.status == .completed else { throw writer.error ?? RenderError(message: "视频编码失败") }
-        let composition = AVMutableComposition(); let videoAsset = AVURLAsset(url: temp)
-        guard let source = try await videoAsset.loadTracks(withMediaType:.video).first, let track = composition.addMutableTrack(withMediaType:.video,preferredTrackID:kCMPersistentTrackID_Invalid) else { throw RenderError(message: "视频合成失败") }
-        let full = try await videoAsset.load(.duration); try track.insertTimeRange(CMTimeRange(start:.zero,duration:full),of:source,at:.zero)
-        if let at = composition.addMutableTrack(withMediaType:.audio,preferredTrackID:kCMPersistentTrackID_Invalid) {
-            var offset = 0
-            for (i,u) in audio.enumerated() { if let u { let a = AVURLAsset(url:u); if let t = try await a.loadTracks(withMediaType:.audio).first { let d = try await a.load(.duration); try at.insertTimeRange(CMTimeRange(start:.zero,duration:d),of:t,at:CMTime(value:Int64(offset),timescale:fps)) } }; offset += lengths[i] }
+        let final: URL
+        if audio.allSatisfy({ $0 == nil }) {
+            final = temp
+        } else {
+            final = dir.appendingPathComponent("final.mp4")
+            progress(0.9)
+            try await mux(video: temp, audio: audio, lengths: lengths, output: final)
         }
-        guard let exporter = AVAssetExportSession(asset: composition,presetName:AVAssetExportPresetHighestQuality) else { throw RenderError(message:"无法导出 MP4") }
-        let final = dir.appendingPathComponent("final.mp4"); exporter.outputURL = final; exporter.outputFileType = .mp4; exporter.shouldOptimizeForNetworkUse = true; progress(0.9); await exporter.export(); guard exporter.status == .completed else { throw exporter.error ?? RenderError(message:"音视频合成失败") }
-        if fm.fileExists(atPath:output.path) { _ = try fm.replaceItemAt(output,withItemAt:final) } else { try fm.copyItem(at:final,to:output) }; progress(1)
+        do {
+            if fm.fileExists(atPath: output.path) {
+                _ = try fm.replaceItemAt(output, withItemAt: final)
+            } else {
+                try fm.copyItem(at: final, to: output)
+            }
+        } catch {
+            throw RenderError(message: "保存视频失败：\(diagnostic(error))")
+        }
+        progress(1)
+    }
+
+    static func diagnostic(_ error: Error) -> String {
+        let e = error as NSError
+        var result = "\(e.domain) (\(e.code)): \(e.localizedDescription)"
+        if let reason = e.localizedFailureReason { result += " / \(reason)" }
+        if let underlying = e.userInfo[NSUnderlyingErrorKey] as? NSError {
+            result += " / underlying: \(underlying.domain) (\(underlying.code)): \(underlying.localizedDescription)"
+        }
+        return result
+    }
+
+    // Preserve the already encoded H.264 stream; encode narration explicitly as AAC.
+    static func mux(video: URL, audio: [URL?], lengths: [Int], output: URL) async throws {
+        let videoAsset = AVURLAsset(url: video)
+        guard let vt = try await videoAsset.loadTracks(withMediaType: .video).first,
+              let format = try await vt.load(.formatDescriptions).first else {
+            throw RenderError(message: "合成阶段：找不到 H.264 视频轨道")
+        }
+        let composition = AVMutableComposition()
+        guard let at = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw RenderError(message: "合成阶段：无法创建配音轨道")
+        }
+        var offset = 0
+        var inserted = false
+        for (i, url) in audio.enumerated() {
+            if let url {
+                let asset = AVURLAsset(url: url)
+                guard let track = try await asset.loadTracks(withMediaType: .audio).first else {
+                    throw RenderError(message: "第 \(i+1) 个分镜没有有效配音轨道")
+                }
+                let range = try await track.load(.timeRange)
+                let limit = CMTime(value: Int64(lengths[i]), timescale: fps)
+                let duration = CMTimeMinimum(range.duration, limit)
+                guard duration.isNumeric, CMTimeCompare(duration, .zero) > 0 else {
+                    throw RenderError(message: "第 \(i+1) 个分镜配音时长无效")
+                }
+                try at.insertTimeRange(CMTimeRange(start: range.start, duration: duration), of: track, at: CMTime(value: Int64(offset), timescale: fps))
+                inserted = true
+            }
+            offset += lengths[i]
+        }
+        guard inserted else { throw RenderError(message: "没有可合成的配音") }
+        let vr = try AVAssetReader(asset: videoAsset)
+        let vo = AVAssetReaderTrackOutput(track: vt, outputSettings: nil)
+        vo.alwaysCopiesSampleData = false
+        guard vr.canAdd(vo) else { throw RenderError(message: "无法读取视频轨道") }
+        vr.add(vo)
+        let ar = try AVAssetReader(asset: composition)
+        let ao = AVAssetReaderAudioMixOutput(audioTracks: [at], audioSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 44100,
+            AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ])
+        guard ar.canAdd(ao) else { throw RenderError(message: "无法读取配音轨道") }
+        ar.add(ao)
+        let w = try AVAssetWriter(outputURL: output, fileType: .mp4)
+        w.shouldOptimizeForNetworkUse = true
+        let vi = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: format)
+        let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 44100,
+            AVNumberOfChannelsKey: 2,
+            AVEncoderBitRateKey: 128000
+        ])
+        guard w.canAdd(vi), w.canAdd(ai) else { throw RenderError(message: "无法建立 MP4 音视频输出轨道") }
+        w.add(vi); w.add(ai)
+        guard vr.startReading() else { throw RenderError(message: "视频读取启动失败：\(vr.error.map { diagnostic($0) } ?? "unknown")") }
+        guard ar.startReading() else { vr.cancelReading(); throw RenderError(message: "音频读取启动失败：\(ar.error.map { diagnostic($0) } ?? "unknown")") }
+        guard w.startWriting() else { vr.cancelReading(); ar.cancelReading(); throw RenderError(message: "MP4 合成启动失败：\(w.error.map { diagnostic($0) } ?? "unknown")") }
+        w.startSession(atSourceTime: .zero)
+        var vd = false, ad = false
+        var lastProgress = Date()
+        defer {
+            if vr.status == .reading { vr.cancelReading() }
+            if ar.status == .reading { ar.cancelReading() }
+            if w.status == .writing { w.cancelWriting() }
+        }
+        while !vd || !ad {
+            if w.status == .failed || w.status == .cancelled {
+                throw RenderError(message: "MP4 写入失败：\(w.error.map { diagnostic($0) } ?? "unknown")")
+            }
+            var advanced = false
+            if !vd && vi.isReadyForMoreMediaData {
+                if let sample = vo.copyNextSampleBuffer() {
+                    guard vi.append(sample) else { throw RenderError(message: "视频封装失败：\(w.error.map { diagnostic($0) } ?? "unknown")") }
+                } else {
+                    guard vr.status != .failed && vr.status != .cancelled else { throw RenderError(message: "视频读取失败：\(vr.error.map { diagnostic($0) } ?? "unknown")") }
+                    vi.markAsFinished(); vd = true
+                }
+                advanced = true
+            }
+            if !ad && ai.isReadyForMoreMediaData {
+                if let sample = ao.copyNextSampleBuffer() {
+                    guard ai.append(sample) else { throw RenderError(message: "AAC 编码失败：\(w.error.map { diagnostic($0) } ?? "unknown")") }
+                } else {
+                    guard ar.status != .failed && ar.status != .cancelled else { throw RenderError(message: "配音读取失败：\(ar.error.map { diagnostic($0) } ?? "unknown")") }
+                    ai.markAsFinished(); ad = true
+                }
+                advanced = true
+            }
+            if advanced { lastProgress = Date() }
+            else {
+                if Date().timeIntervalSince(lastProgress) > 60 { throw RenderError(message: "音视频合成超过 60 秒没有进展") }
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+        }
+        await w.finishWriting()
+        guard w.status == .completed else {
+            throw RenderError(message: "MP4 封装完成失败：\(w.error.map { diagnostic($0) } ?? "unknown")")
+        }
     }
 }
