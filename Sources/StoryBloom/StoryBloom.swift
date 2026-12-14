@@ -1127,7 +1127,7 @@ enum CloudKeyframeAPI {
         struct Item: Decodable { let b64_json: String }
         let data: [Item]
     }
-    static func generate(key: String, model: String, prompt: String, layout: RIFEGrid, highResolution: Bool, reference: Data?) async throws -> (Data, Int, Int) {
+    static func generate(key: String, model: String, prompt: String, layout: RIFEGrid, highResolution: Bool, reference: Data?, outputFormat: String, compression: Int) async throws -> (Data, Int, Int) {
         guard !key.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { throw RenderError(message:"请填写自己的 OpenAI API Key") }
         let size: String
         if highResolution {
@@ -1141,7 +1141,7 @@ enum CloudKeyframeAPI {
         request.httpMethod = "POST"
         request.timeoutInterval = 300
         request.setValue("Bearer "+key.trimmingCharacters(in:.whitespacesAndNewlines),forHTTPHeaderField:"Authorization")
-        let fields = ["model":model,"prompt":prompt,"size":size,"quality":"high","output_format":"jpeg","output_compression":"90","n":"1"]
+        let fields = ["model":model,"prompt":prompt,"size":size,"quality":"high","output_format":outputFormat,"output_compression":String(max(0,min(100,compression))),"n":"1"]
         if let reference {
             let boundary = "StoryBloom-"+UUID().uuidString
             request.setValue("multipart/form-data; boundary="+boundary,forHTTPHeaderField:"Content-Type")
@@ -1155,7 +1155,7 @@ enum CloudKeyframeAPI {
             request.httpBody = body
         } else {
             var json: [String:Any] = fields
-            json["n"] = 1; json["output_compression"] = 90
+            json["n"] = 1; json["output_compression"] = max(0,min(100,compression))
             request.setValue("application/json",forHTTPHeaderField:"Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject:json)
         }
@@ -1181,6 +1181,8 @@ struct CloudKeyframeView: View {
     @State private var key = ""
     @State private var action = "The girl holds her toothbrush and brushes gently from left to right, then returns to the starting pose."
     @State private var highResolution = false
+    @AppStorage("storybloom.imageFormat") private var outputFormat = "webp"
+    @AppStorage("storybloom.imageCompression") private var compression = 80
     @State private var reference: Data?
     @State private var result: Data?
     @State private var busy = false
@@ -1216,13 +1218,25 @@ struct CloudKeyframeView: View {
                             Button("导入角色参考图",action:chooseReference)
                             if reference != nil { Button("移除") { reference=nil }; Text("已载入").font(.caption) }
                         }
-                        Text("JPEG 90% · API 费用独立于 ChatGPT 订阅").font(.caption).foregroundStyle(.secondary)
+                        Text("服务端图片压缩").font(.headline)
+                        Picker("输出格式",selection:$outputFormat) {
+                            Text("WebP（推荐）").tag("webp")
+                            Text("JPEG").tag("jpeg")
+                        }.pickerStyle(.segmented)
+                        Picker("编码质量",selection:$compression) {
+                            Text("省流 60").tag(60)
+                            Text("均衡 80").tag(80)
+                            Text("高清 90").tag(90)
+                            Text("最高 100").tag(100)
+                        }
+                        Text("服务端编码后再下载，保留像素尺寸。数值越低通常文件越小；不保证固定文件大小。API 费用独立于 ChatGPT 订阅。").font(.caption).foregroundStyle(.secondary)
                     }.disabled(busy)
                 }.frame(width:350,height:390)
                 VStack {
                     if let result, let im=NSImage(data:result) { Image(nsImage:im).resizable().scaledToFit().frame(width:370,height:330) }
                     else { Image(systemName:"photo.on.rectangle.angled").font(.system(size:58)).foregroundStyle(.secondary).frame(width:370,height:330) }
                     if bytes>0 { Text("本次 API 请求及响应正文：\(Double(bytes)/1_000_000,specifier:"%.2f") MB").font(.caption) }
+                    if let result { Text("压缩后图片：\(Double(result.count)/1_000_000,specifier:"%.2f") MB").font(.caption) }
                 }
             }
             Text(message).font(.caption).textSelection(.enabled)
@@ -1238,6 +1252,8 @@ struct CloudKeyframeView: View {
         .onChange(of:layout) { _ in result=nil }
         .onChange(of:action) { _ in result=nil }
         .onChange(of:highResolution) { _ in result=nil }
+        .onChange(of:outputFormat) { _ in result=nil }
+        .onChange(of:compression) { _ in result=nil }
     }
     func chooseReference() {
         let p=NSOpenPanel(); p.allowedContentTypes=[.image]
@@ -1246,11 +1262,11 @@ struct CloudKeyframeView: View {
         result=nil
     }
     func generate() {
-        let k=key,m=model,p=prompt,l=layout,h=highResolution,ref=reference
+        let k=key,m=model,p=prompt,l=layout,h=highResolution,ref=reference,format=outputFormat,q=compression
         busy=true; result=nil; bytes=0; message="正在请求云端生成关键帧…"
         task=Task {
             do {
-                let (image,upload,download)=try await CloudKeyframeAPI.generate(key:k,model:m,prompt:p,layout:l,highResolution:h,reference:ref)
+                let (image,upload,download)=try await CloudKeyframeAPI.generate(key:k,model:m,prompt:p,layout:l,highResolution:h,reference:ref,outputFormat:format,compression:q)
                 try Task.checkCancellation()
                 result=image; bytes=upload+download; message="生成完成。确认每格都是完整画面后自动拆分。"
             } catch { message=error is CancellationError ? "请求已取消（服务端可能仍计费）" : error.localizedDescription }
