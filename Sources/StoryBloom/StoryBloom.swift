@@ -1253,7 +1253,7 @@ enum CloudKeyframeAPI {
         struct Item: Decodable { let b64_json: String }
         let data: [Item]
     }
-    static func generate(key: String, model: String, prompt: String, layout: RIFEGrid, highResolution: Bool, reference: Data?, outputFormat: String, compression: Int, singleFrame: Bool = false) async throws -> (Data, Int, Int) {
+    static func generate(key: String, model: String, prompt: String, layout: RIFEGrid, highResolution: Bool, reference: Data?, outputFormat: String, compression: Int, singleFrame: Bool = false, additionalReferences: [Data] = []) async throws -> (Data, Int, Int) {
         guard !key.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { throw RenderError(message:"请填写自己的 OpenAI API Key") }
         let size: String
         if singleFrame {
@@ -1264,22 +1264,27 @@ enum CloudKeyframeAPI {
         } else {
             size = layout == .portraitSix ? "1024x1536" : layout == .nine ? "1024x1024" : "1536x1024"
         }
-        let endpoint = reference == nil ? "generations" : "edits"
+        let references = (reference.map { [$0] } ?? []) + additionalReferences
+        let endpoint = references.isEmpty ? "generations" : "edits"
         var request = URLRequest(url: URL(string:"https://api.openai.com/v1/images/"+endpoint)!)
         request.httpMethod = "POST"
         request.timeoutInterval = 300
         request.setValue("Bearer "+key.trimmingCharacters(in:.whitespacesAndNewlines),forHTTPHeaderField:"Authorization")
         let fields = ["model":model,"prompt":prompt,"size":size,"quality":"high","output_format":outputFormat,"output_compression":String(max(0,min(100,compression))),"n":"1"]
-        if let reference {
+        if !references.isEmpty {
             let boundary = "StoryBloom-"+UUID().uuidString
             request.setValue("multipart/form-data; boundary="+boundary,forHTTPHeaderField:"Content-Type")
             var body = Data()
             for (k,v) in fields {
                 body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(k)\"\r\n\r\n\(v)\r\n".utf8))
             }
-            body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"image\"; filename=\"reference.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".utf8))
-            body.append(reference)
-            body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+            for (index, image) in references.enumerated() {
+                let field = references.count == 1 ? "image" : "image[]"
+                body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(field)\"; filename=\"reference-\(index+1).jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".utf8))
+                body.append(image)
+                body.append(Data("\r\n".utf8))
+            }
+            body.append(Data("--\(boundary)--\r\n".utf8))
             request.httpBody = body
         } else {
             var json: [String:Any] = fields
@@ -1770,7 +1775,7 @@ struct ProductionShot: Codable,Identifiable,Sendable {
     var seconds:Double
     enum CodingKeys:String,CodingKey { case title,visual,action,english,chinese,seconds }
 }
-struct ProductionPlan: Codable,Sendable { var shots:[ProductionShot] }
+struct ProductionPlan: Codable,Sendable { var shots:[ProductionShot]; var cast:[BloomCastMember]? = nil }
 struct CachedStoryClip: Codable,Sendable { let video:Data; let poster:Data; let duration:Double }
 enum ProductionCache {
     static func key(_ description:String,reference:Data?)->String {
@@ -1815,6 +1820,9 @@ struct ProductionWorkbench: View {
     @State private var generated:[UUID:Scene]=[:]
     @State private var reference:Data?
     @State private var referenceName=""
+    @State private var cast:[BloomCastMember]=[]
+    @State private var showCastPicker=false
+    @State private var castLibrary:[BloomCastMember]=[]
     @State private var busy=false
     @State private var stage = 0
     @State private var startedAt = Date()
@@ -1854,6 +1862,13 @@ struct ProductionWorkbench: View {
         }.padding(24).frame(minWidth:840,idealWidth:900,minHeight:660,idealHeight:730)
         .onAppear { if ffmpeg.isEmpty { ffmpeg=RIFEStudioEngine.locateFFmpeg() } }
         .onDisappear { task?.cancel(); cleanMovie() }
+        .sheet(isPresented:$showCastPicker) {
+            BloomCastPicker(initial:cast) { selected in
+                cast=selected; plan=[]; generated=[:]; stage=0
+                message="已选择 \(selected.count) 个固定角色，请重新规划分镜"
+                showCastPicker=false
+            }
+        }
         .confirmationDialog("生成双语分镜？",isPresented:$showPlanConfirmation,titleVisibility:.visible) {
             Button("确认并规划",action:makePlan)
             Button("取消",role:.cancel) { message="已取消分镜规划" }
@@ -1889,11 +1904,12 @@ struct ProductionWorkbench: View {
             Text("AI 将自动生成每幕画面、动作、英文短句和中文翻译。").font(.caption).foregroundStyle(.secondary)
             GroupBox("角色和画风") {
                 VStack(alignment:.leading,spacing:10) {
-                    TextField("角色描述",text:$character)
+                    if cast.isEmpty { TextField("角色描述",text:$character) }
+                    castPane
                     TextField("画风",text:$style)
                     HStack {
                         if let reference,let image=NSImage(data:reference) { Image(nsImage:image).resizable().scaledToFit().frame(width:72,height:72) }
-                        Button("选择角色参考图",action:pickReference)
+                        Button("临时场景参考图",action:pickReference)
                         Text(referenceName.isEmpty ? "可选" : referenceName).font(.caption)
                     }
                 }.padding(8)
@@ -1909,6 +1925,33 @@ struct ProductionWorkbench: View {
             if key.isEmpty { Label("尚未设置 API Key，请展开 AI 服务设置。",systemImage:"exclamationmark.circle").foregroundStyle(.orange) }
             Button("导入已有分镜计划",action:importPlan)
         }.disabled(busy)
+    }
+    private var castPane: some View {
+        VStack(alignment:.leading,spacing:8) {
+            HStack {
+                Text("本集固定角色").font(.headline)
+                Spacer()
+                Button("从素材库选择") { showCastPicker=true }
+            }
+            if cast.isEmpty { Text("未选择固定角色；可使用文字描述临时生成。").font(.caption).foregroundStyle(.secondary) }
+            else {
+                ScrollView(.horizontal) {
+                    HStack(spacing:10) {
+                        ForEach(cast) { member in
+                            VStack {
+                                if let image=NSImage(data:member.image) { Image(nsImage:image).resizable().scaledToFit().frame(width:80,height:80) }
+                                Text(member.name).font(.caption)
+                                Text(member.category).font(.caption2).foregroundStyle(.secondary)
+                            }.padding(6).background(Color.pink.opacity(0.08)).cornerRadius(8)
+                        }
+                    }
+                }
+                Text("角色名称与参考图会用于故事规划和每幕绘图。").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+    private var castDescription:String {
+        cast.isEmpty ? character : cast.enumerated().map { "Reference \($0.offset+1): \($0.element.name), \($0.element.category), \($0.element.notes)" }.joined(separator:"; ")
     }
     private var reviewPane: some View {
         VStack(alignment:.leading,spacing:12) {
@@ -1999,7 +2042,7 @@ struct ProductionWorkbench: View {
     func installPlan(_ data:Data) throws {
         let decoded=try JSONDecoder().decode(ProductionPlan.self,from:data)
         guard (1...60).contains(decoded.shots.count),decoded.shots.allSatisfy({$0.seconds.isFinite && (2...20).contains($0.seconds) && !$0.visual.isEmpty}) else { throw RenderError(message:"分镜数量、内容或时长无效（1–60幕，每幕2–20秒）") }
-        plan=decoded.shots; generated=[:]; stage=1; maxRequests=min(60,max(1,plan.count))
+        if let savedCast=decoded.cast { cast=savedCast }; plan=decoded.shots; generated=[:]; stage=1; maxRequests=min(60,max(1,plan.count))
         message="已规划 \(plan.count) 幕，请确认后批量生成"
     }
     func importPlan() {
@@ -2009,16 +2052,16 @@ struct ProductionWorkbench: View {
     func savePlan() {
         let p=NSSavePanel(); p.allowedContentTypes=[.json]; p.nameFieldStringValue="StoryBloom-分镜计划.json"
         guard p.runModal() == .OK,let url=p.url else { return }
-        do { let encoder=JSONEncoder(); encoder.outputFormatting=[.prettyPrinted,.sortedKeys]; try encoder.encode(ProductionPlan(shots:plan)).write(to:url,options:.atomic); message="分镜计划已保存，可重新导入并复用缓存" } catch { message=error.localizedDescription }
+        do { let encoder=JSONEncoder(); encoder.outputFormatting=[.prettyPrinted,.sortedKeys]; try encoder.encode(ProductionPlan(shots:plan,cast:cast)).write(to:url,options:.atomic); message="分镜计划已保存，可重新导入并复用缓存" } catch { message=error.localizedDescription }
     }
     func makePlan() {
-        let k=key,m=textModel,storyText=story,n=desired,c=character
+        let k=key,m=textModel,storyText=story,n=desired,c=castDescription,castImages=cast.map { $0.image }
         guard !busy else { return }
         startedAt=Date(); busy=true; message="正在连接 OpenAI，规划双语分镜…"
         task=Task {
             defer { busy=false }
             do {
-                let data=try await StoryTextAPI.request(key:k,model:m,prompt:"Create \(n) preschool English learning storyboard scenes from this story: \(storyText). Character continuity: \(c). Return JSON object with shots array; each shot has title, visual, action, english, chinese (all strings), seconds (number between 2 and 20). Simple short natural English dialogue and accurate Chinese. One action per shot, same hand for props, small incremental motion, no camera cuts within shot.")
+                let data=try await StoryTextAPI.request(key:k,model:m,prompt:"Create \(n) preschool English learning storyboard scenes from this story: \(storyText). Character continuity: \(c). Use the named reference characters consistently, only include characters relevant to each scene, preserve their visual identities. Return JSON object with shots array; each shot has title, visual, action, english, chinese (all strings), seconds (number between 2 and 20). Simple short natural English dialogue and accurate Chinese. One action per shot, same hand for props, small incremental motion, no camera cuts within shot.",images:castImages)
                 try Task.checkCancellation(); try installPlan(data)
             } catch { message=Task.isCancelled ? "已取消" : error.localizedDescription }
         }
@@ -2027,7 +2070,10 @@ struct ProductionWorkbench: View {
         let limit=maxRequests, budget=trafficBudget*1_000_000
         guard !busy else { return }
         guard FileManager.default.isExecutableFile(atPath:rife),FileManager.default.isExecutableFile(atPath:ffmpeg),FileManager.default.fileExists(atPath:URL(fileURLWithPath:rife).deletingLastPathComponent().appendingPathComponent(rifeModel).path) else { message="请先配置可用的 RIFE、模型与 FFmpeg"; return }
-        let snapshot=plan,k=key,m=imageModel,c=character,sty=style,fmt=format,q=compression,ref=reference,rb=rife,rm=rifeModel,ff=ffmpeg,selectedHand=hand
+        let snapshot=plan,k=key,m=imageModel,c=castDescription,sty=style,fmt=format,q=compression,ref=reference,rb=rife,rm=rifeModel,ff=ffmpeg,selectedHand=hand
+        let fixedRefs=cast.map { $0.image }
+        let allRefs=fixedRefs + (ref.map { [$0] } ?? [])
+        let combinedRef=allRefs.reduce(into:Data()) { data,image in data.append(Data(SHA256.hash(data:image))) }
         calls=0; bytes=0; startedAt=Date(); busy=true; message="正在准备动画制作…"
         task=Task {
             defer { busy=false; activeShot=nil }
@@ -2037,14 +2083,14 @@ struct ProductionWorkbench: View {
                     if generated[shot.id] != nil { continue }
                     activeShot=shot.id
                     let beats=MotionBeatPlanner.beats(action:shot.action,count:6,partner:"",loop:false)
-                    let prompt="Create one 3-column 2-row contact sheet of six full sequential images, equal dimensions, no gutters. Characters: \(c). Style: \(sty). Scene: \(shot.visual). Action: \(shot.action). \(MotionContinuity.rules(action:shot.action,hand:selectedHand,amplitude:"small")). Timing: \(beats.joined(separator:"; ")). Fixed camera, lighting, background, consistent props. Each cell a complete scene."
-                    let cacheKey=ProductionCache.key("v1|\(m)|\(fmt)|\(q)|\(rm)|\(shot.seconds)|"+prompt,reference:ref)
+                    let prompt="Create one 3-column 2-row contact sheet of six full sequential images, equal dimensions, no gutters. Characters: \(c). The numbered reference images show fixed character identities, not the desired scene composition. Keep their species, face, colors, clothing and proportions. Draw only the characters called for in this scene; do not copy the reference background or add the remaining cast. Style: \(sty). Scene: \(shot.visual). Action: \(shot.action). \(MotionContinuity.rules(action:shot.action,hand:selectedHand,amplitude:"small")). Timing: \(beats.joined(separator:"; ")). Fixed camera, lighting, background, consistent props. Each cell a complete scene."
+                    let cacheKey=ProductionCache.key("v1|\(m)|\(fmt)|\(q)|\(rm)|\(shot.seconds)|"+prompt,reference:combinedRef)
                     var clip:CachedStoryClip
                     if let cached=ProductionCache.read(cacheKey) { clip=cached; message="复用素材：\(shot.title)" }
                     else {
                         guard calls<limit,Double(bytes)<budget else { message="已达到本轮预算，保留已完成分镜，可继续下一轮"; return }
                         calls+=1; message="正在出图：\(shot.title)"
-                        let (image,u,d)=try await CloudKeyframeAPI.generate(key:k,model:m,prompt:prompt,layout:.six,highResolution:false,reference:ref,outputFormat:fmt,compression:q)
+                        let (image,u,d)=try await CloudKeyframeAPI.generate(key:k,model:m,prompt:prompt,layout:.six,highResolution:false,reference:allRefs.first,outputFormat:fmt,compression:q,additionalReferences:Array(allRefs.dropFirst()))
                         bytes+=u+d
                         try Task.checkCancellation()
                         let frames=try RIFEStudioEngine.split(image,grid:.six)
@@ -2206,51 +2252,136 @@ struct BloomSettingsPane: View {
         return panel.runModal() == .OK ? panel.url?.path : nil
     }
 }
-struct BloomAssetsPane: View {
-    @State private var files: [URL] = []
-    @State private var message = ""
-    private var folder: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("StoryBloom/Characters", isDirectory: true)
+
+// MARK: - Persistent named character library
+struct BloomCastMember: Codable, Identifiable, Sendable {
+    var id:String
+    var name:String
+    var category:String
+    var notes:String
+    var image:Data
+}
+private struct BloomCastMetadata: Codable {
+    var name:String
+    var category:String
+    var notes:String
+}
+enum BloomCastStore {
+    static var folder:URL {
+        FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("StoryBloom/Characters",isDirectory:true)
     }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack { Text("素材库").font(.largeTitle.bold()); Spacer(); Button("导入角色参考图", action: add) }
-            Text("角色参考图片可在 AI 绘图时复用。").foregroundStyle(.secondary)
+    static func read() -> [BloomCastMember] {
+        let urls=(try? FileManager.default.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil)) ?? []
+        return urls.sorted{$0.lastPathComponent<$1.lastPathComponent}.compactMap { url in
+            guard url.pathExtension != "json",let data=try? Data(contentsOf:url),
+                  let src=CGImageSourceCreateWithData(data as CFData,nil),
+                  let cg=CGImageSourceCreateThumbnailAtIndex(src,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:1024,kCGImageSourceCreateThumbnailWithTransform:true] as CFDictionary),
+                  let jpeg=NSBitmapImageRep(cgImage:cg).representation(using:.jpeg,properties:[.compressionFactor:0.85]) else { return nil }
+            let raw=url.deletingPathExtension().lastPathComponent
+            let name=raw.count>37 && UUID(uuidString:String(raw.prefix(36))) != nil ? String(raw.dropFirst(37)) : raw
+            let metaURL=url.appendingPathExtension("json")
+            let meta=(try? Data(contentsOf:metaURL)).flatMap { try? JSONDecoder().decode(BloomCastMetadata.self,from:$0) }
+            return BloomCastMember(id:url.lastPathComponent,name:meta?.name ?? name,category:meta?.category ?? "人物",notes:meta?.notes ?? "",image:jpeg)
+        }
+    }
+    static func save(_ member:BloomCastMember) throws {
+        let meta=BloomCastMetadata(name:member.name,category:member.category,notes:member.notes)
+        try JSONEncoder().encode(meta).write(to:folder.appendingPathComponent(member.id).appendingPathExtension("json"),options:.atomic)
+    }
+}
+struct BloomAssetsPane: View {
+    @State private var members:[BloomCastMember]=[]
+    @State private var message=""
+    @State private var filter="全部"
+    private var visible:[BloomCastMember] { members.filter { filter=="全部" || $0.category==filter } }
+    var body:some View {
+        VStack(alignment:.leading,spacing:16) {
+            HStack { Text("角色素材库").font(.largeTitle.bold()); Spacer(); Button("导入角色",action:add).buttonStyle(.borderedProminent) }
+            Text("建立固定人物和小动物档案，连载故事中直接选择使用。").foregroundStyle(.secondary)
+            Picker("类别",selection:$filter) { ForEach(["全部","人物","动物","其他"],id:\.self) { Text($0).tag($0) } }.pickerStyle(.segmented)
             ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 140))], spacing: 12) {
-                    ForEach(files, id: \.self) { url in
-                        VStack {
-                            if let image = NSImage(contentsOf: url) { Image(nsImage: image).resizable().scaledToFit().frame(height: 120) }
-                            Text(url.deletingPathExtension().lastPathComponent).lineLimit(1)
-                        }.padding(8).background(Color.secondary.opacity(0.08)).cornerRadius(8)
+                LazyVGrid(columns:[GridItem(.adaptive(minimum:205))],spacing:12) {
+                    ForEach(visible) { member in
+                        BloomCastEditor(member:member) { updated in
+                            do { try BloomCastStore.save(updated); reload(); message="角色档案已保存" } catch { message=error.localizedDescription }
+                        }
                     }
                 }
             }
             HStack {
-                Button("打开角色文件夹") { try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true); NSWorkspace.shared.open(folder) }
-                Button("打开动画缓存") { if let url = try? ProductionCache.directory() { NSWorkspace.shared.open(url) } }
-                Button("刷新", action: reload)
+                Button("打开角色文件夹") { try? FileManager.default.createDirectory(at:BloomCastStore.folder,withIntermediateDirectories:true); NSWorkspace.shared.open(BloomCastStore.folder) }
+                Button("打开动画缓存") { if let url=try? ProductionCache.directory() { NSWorkspace.shared.open(url) } }
+                Button("刷新",action:reload)
             }
             Text(message).font(.caption)
-        }.padding(28).onAppear(perform: reload)
+        }.padding(28).onAppear(perform:reload)
     }
-    private func reload() {
-        files = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []).filter { NSImage(contentsOf: $0) != nil }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-    }
+    private func reload() { members=BloomCastStore.read() }
     private func add() {
-        let p = NSOpenPanel(); p.allowedContentTypes = [.image]; p.allowsMultipleSelection = true
-        guard p.runModal() == .OK else { return }
+        let p=NSOpenPanel(); p.allowedContentTypes=[.image]; p.allowsMultipleSelection=true
+        guard p.runModal()==.OK else { return }
         do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            for url in p.urls {
-                let target = folder.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent)
-                try FileManager.default.copyItem(at: url, to: target)
-            }
-            reload(); message = "已导入角色素材"
-        } catch { message = error.localizedDescription }
+            try FileManager.default.createDirectory(at:BloomCastStore.folder,withIntermediateDirectories:true)
+            for url in p.urls { try FileManager.default.copyItem(at:url,to:BloomCastStore.folder.appendingPathComponent(UUID().uuidString+"-"+url.lastPathComponent)) }
+            reload(); message="已导入角色，请填写名字和类别并保存档案"
+        } catch { message=error.localizedDescription }
     }
 }
-
+private struct BloomCastEditor: View {
+    @State var member:BloomCastMember
+    let save:(BloomCastMember)->Void
+    var body:some View {
+        VStack(alignment:.leading,spacing:8) {
+            if let image=NSImage(data:member.image) { Image(nsImage:image).resizable().scaledToFit().frame(height:140).frame(maxWidth:.infinity) }
+            TextField("角色名字",text:$member.name)
+            Picker("类别",selection:$member.category) { ForEach(["人物","动物","其他"],id:\.self) { Text($0).tag($0) } }
+            TextField("外形、性格或固定服装",text:$member.notes)
+            Button("保存档案") { save(member) }.disabled(member.name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+        }.padding(12).background(Color.secondary.opacity(0.07)).cornerRadius(12)
+    }
+}
+private struct BloomCastPicker: View {
+    let initial:[BloomCastMember]
+    let apply:([BloomCastMember])->Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var members:[BloomCastMember]=[]
+    @State private var selected:Set<String>=[]
+    @State private var filter="全部"
+    var body:some View {
+        VStack(alignment:.leading,spacing:12) {
+            Text("选择本集角色").font(.title2.bold())
+            Text("最多选择6个固定角色，每个角色保留独立参考图。").foregroundStyle(.secondary)
+            Picker("类别",selection:$filter) { ForEach(["全部","人物","动物","其他"],id:\.self) { Text($0).tag($0) } }.pickerStyle(.segmented)
+            ScrollView {
+                LazyVGrid(columns:[GridItem(.adaptive(minimum:130))],spacing:10) {
+                    ForEach(members.filter { filter=="全部" || $0.category==filter }) { member in
+                        Button {
+                            if selected.contains(member.id) { selected.remove(member.id) }
+                            else if selected.count<6 { selected.insert(member.id) }
+                        } label: {
+                            VStack {
+                                if let image=NSImage(data:member.image) { Image(nsImage:image).resizable().scaledToFit().frame(height:100) }
+                                Text(member.name)
+                                Image(systemName:selected.contains(member.id) ? "checkmark.circle.fill" : "circle").foregroundStyle(.pink)
+                            }.padding(8).frame(maxWidth:.infinity).background(selected.contains(member.id) ? Color.pink.opacity(0.18) : Color.secondary.opacity(0.08)).cornerRadius(10)
+                        }.buttonStyle(.plain)
+                    }
+                }
+                if members.isEmpty { Text("素材库尚无角色，请先在主界面导入图片。").foregroundStyle(.secondary) }
+            }
+            HStack {
+                Button("取消") { dismiss() }; Spacer()
+                Text("已选 \(selected.count) 个")
+                Button("确认角色") { apply(members.filter { selected.contains($0.id) }); dismiss() }.buttonStyle(.borderedProminent)
+            }
+        }.padding(20).frame(width:660,height:510)
+        .onAppear {
+            members=BloomCastStore.read()
+            for member in initial where !members.contains(where:{$0.id==member.id}) { members.append(member) }
+            selected=Set(initial.map{$0.id})
+        }
+    }
+}
 
 private struct ProductionEditableRow: View {
     let number:Int
