@@ -7,6 +7,7 @@ import AudioToolbox
 import AVKit
 import Vision
 import CoreImage
+import ImageIO
 
 struct Scene: Identifiable, Codable, Sendable {
     var id = UUID()
@@ -22,6 +23,8 @@ struct Scene: Identifiable, Codable, Sendable {
     var effect: String? = nil
     var sway: Bool? = nil
     var animation: LocalAnimation? = nil
+    var videoData: Data? = nil
+    var videoDuration: Double? = nil
 }
 enum Motion: String, Codable, CaseIterable, Identifiable, Sendable {
     case still = "静止", zoomIn = "缓慢推进", zoomOut = "缓慢拉远", pan = "横向移动"
@@ -67,6 +70,7 @@ struct Studio: View {
     @State private var previewURL: URL?
     @State private var showPreview = false
     @State private var showAnimation = false
+    @State private var showRIFE = false
     @State private var synthesizer = AVSpeechSynthesizer()
     var index: Int? { scenes.firstIndex { $0.id == selection } }
     var body: some View {
@@ -76,7 +80,8 @@ struct Studio: View {
                 VStack(alignment: .leading) { Text("StoryBloom 绘本动画工坊").font(.title2.bold()); Text("儿童英语 · 动态绘本 · 本地制作").font(.caption).foregroundStyle(.secondary) }
                 Spacer()
                 Button("示例绘本", action: loadDemo).disabled(exporting)
-                Button("AI 动画工作台") { showAnimation = true }.disabled(index == nil || exporting)
+                Button("智能插帧") { showRIFE = true }.buttonStyle(.borderedProminent).disabled(exporting)
+                Menu("高级") { Button("旧版局部动画") { showAnimation = true }.disabled(index == nil || exporting) }
                 Button("完整预览", action: fullPreview).disabled(scenes.isEmpty || exporting)
                 Button("导入图片", action: addImages).disabled(exporting)
                 Button("打开项目", action: openProject).disabled(exporting)
@@ -111,7 +116,7 @@ struct Studio: View {
                                 }.clipped().cornerRadius(10)
                             }.aspectRatio(9/16.0, contentMode: .fit)
                         }
-                        HStack { Button(playing ? "重新预览" : "预览动态") { start = Date(); playing = true }; Button("动作成片预览", action: previewAnimation).disabled(exporting || scene.animation == nil); Button("停止") { playing = false; synthesizer.stopSpeaking(at: .immediate) }; Button("试听英语") { let u = AVSpeechUtterance(string: scene.english); u.voice = AVSpeechSynthesisVoice(language: "en-US"); u.rate = 0.42; synthesizer.stopSpeaking(at: .immediate); synthesizer.speak(u) }.disabled(scene.english.isEmpty) }
+                        HStack { Button(playing ? "重新预览" : "预览动态") { start = Date(); playing = true }; Button("动作成片预览", action: previewAnimation).disabled(exporting || (scene.animation == nil && scene.videoData == nil)); Button("停止") { playing = false; synthesizer.stopSpeaking(at: .immediate) }; Button("试听英语") { let u = AVSpeechUtterance(string: scene.english); u.voice = AVSpeechSynthesisVoice(language: "en-US"); u.rate = 0.42; synthesizer.stopSpeaking(at: .immediate); synthesizer.speak(u) }.disabled(scene.english.isEmpty) }
                     } else { Spacer(); Image(systemName: "photo.on.rectangle.angled").font(.system(size: 64)).foregroundStyle(.pink.opacity(0.6)); Text("导入第一张绘本图片").foregroundStyle(.secondary); Spacer() }
                 }.padding(20).frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
                 ScrollView {
@@ -159,6 +164,16 @@ struct Studio: View {
             }.frame(height: 65).disabled(exporting)
             Divider(); HStack { if exporting { ProgressView(value: progress).frame(width: 180); Button("取消") { renderTask?.cancel(); status = "正在取消…" } }; Text(status).font(.caption).textSelection(.enabled); Spacer() }.padding(12)
         }.onChange(of: selection) { _ in playing = false }
+        .sheet(isPresented: $showRIFE) {
+            RIFEWorkbench { result in
+                var shot = Scene(image: result.poster, name: result.name, duration: result.duration, motion: .still)
+                shot.videoData = result.video
+                shot.videoDuration = result.duration
+                scenes.append(shot); selection = shot.id
+                status = "已加入智能插帧动画：\(result.name)"
+                showRIFE = false
+            }
+        }
         .sheet(isPresented: $showAnimation) {
             if let i = index {
                 AnimationWorkbench(scene: scenes[i]) { animation, duration in
@@ -279,9 +294,28 @@ enum Renderer {
         for (i, scene) in scenes.enumerated() {
             guard let im = NSImage(data: scene.image), let cg = im.cgImage(forProposedRect: nil, context: nil, hints: nil) else { throw RenderError(message: "图片无法读取：\(scene.name)") }
             let animationEngine = scene.animation.map { LocalAnimationEngine(image: cg, animation: $0) }
+            var clip: AVAssetImageGenerator?
+            var clipDuration = 0.0
+            if let data = scene.videoData {
+                let url = dir.appendingPathComponent("clip-\(i).mp4")
+                try data.write(to: url)
+                let asset = AVURLAsset(url: url)
+                clipDuration = try await asset.load(.duration).seconds
+                guard clipDuration.isFinite && clipDuration > 0 else { throw RenderError(message: "动画片段时长无效") }
+                let generator = AVAssetImageGenerator(asset: asset)
+                generator.appliesPreferredTrackTransform = true
+                generator.requestedTimeToleranceBefore = .zero
+                generator.requestedTimeToleranceAfter = .zero
+                clip = generator
+            }
             for n in 0..<lengths[i] {
                 try Task.checkCancellation()
                 while !input.isReadyForMoreMediaData { if writer.status == .failed || writer.status == .cancelled { throw writer.error ?? RenderError(message: "编码中断") }; try await Task.sleep(nanoseconds: 5_000_000) }
+                let clipFrame: CGImage?
+                if let clip {
+                    let t = min(max(0, clipDuration - 0.001), (Double(n)/Double(fps)).truncatingRemainder(dividingBy: clipDuration))
+                    clipFrame = try clip.copyCGImage(at: CMTime(seconds: t, preferredTimescale: 60000), actualTime: nil)
+                } else { clipFrame = nil }
                 try autoreleasepool {
                     var pixel: CVPixelBuffer?; guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixel) == kCVReturnSuccess, let pixel else { throw RenderError(message: "内存不足") }
                     CVPixelBufferLockBaseAddress(pixel, []); defer { CVPixelBufferUnlockBaseAddress(pixel, []) }
@@ -289,10 +323,10 @@ enum Renderer {
                     let w = CGFloat(width), h = CGFloat(height), p = CGFloat(n)/CGFloat(max(1,lengths[i]-1))
                     c.setFillColor(CGColor(gray: 0, alpha: 1)); c.fill(CGRect(x: 0,y: 0,width:w,height:h)); c.interpolationQuality = .high
                     let zoom: CGFloat = scene.motion == .zoomIn ? 1+0.08*p : scene.motion == .zoomOut ? 1.08-0.08*p : scene.motion == .pan ? 1.12 : 1
-                    let scale = max(w/CGFloat(cg.width),h/CGFloat(cg.height))*zoom
-                    let iw = CGFloat(cg.width)*scale, ih = CGFloat(cg.height)*scale
+                    let animated = clipFrame ?? animationEngine?.frame(seconds: Double(n)/Double(fps)) ?? cg
+                    let scale = (clipFrame == nil ? max(w/CGFloat(animated.width),h/CGFloat(animated.height)) : min(w/CGFloat(animated.width),h/CGFloat(animated.height)))*zoom
+                    let iw = CGFloat(animated.width)*scale, ih = CGFloat(animated.height)*scale
                     let x = (w-iw)/2 + (scene.motion == .pan ? (p-0.5)*w*0.09 : 0) + (scene.sway == true ? sin(p*2*CGFloat.pi)*w*0.008 : 0)
-                    let animated = animationEngine?.frame(seconds: Double(n)/Double(fps)) ?? cg
                     c.draw(animated, in: CGRect(x:x,y:(h-ih)/2,width:iw,height:ih))
                     NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(cgContext: c, flipped: false)
                     if scene.sparkle {
@@ -753,5 +787,246 @@ struct LiveMotionPreview: View {
     }
     var previewKey: String {
         String(describing:config.action) + String(describing:config.intensity) + String(describing:config.regions) + String(duration)
+    }
+}
+
+
+// MARK: - RIFE keyframe studio
+struct RIFEClipResult: Sendable {
+    let video: Data
+    let poster: Data
+    let name: String
+    let duration: Double
+}
+enum RIFEGrid: String, CaseIterable, Identifiable {
+    case six = "6宫格（3列2行）", nine = "9宫格（3列3行）", twelve = "12宫格（4列3行）", portraitSix = "6宫格（2列3行）"
+    var id: String { rawValue }
+    var columns: Int { self == .twelve ? 4 : self == .portraitSix ? 2 : 3 }
+    var rows: Int { self == .six ? 2 : 3 }
+}
+enum RIFEStudioEngine {
+    static func png(_ image: CGImage) -> Data {
+        NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) ?? Data()
+    }
+    static func split(_ data: Data, grid: RIFEGrid, trim: Int = 3) throws -> [Data] {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { throw RenderError(message: "无法读取宫格图片") }
+        let w = image.width/grid.columns, h = image.height/grid.rows
+        guard w > 64, h > 64 else { throw RenderError(message: "关键帧尺寸过小，请导入原始高清宫格图") }
+        let cut = max(0,min(trim,min(w,h)/8))
+        let cw = (w-cut*2)/2*2, ch = (h-cut*2)/2*2
+        var output: [Data] = []
+        for row in 0..<grid.rows {
+            for col in 0..<grid.columns {
+                guard let tile = image.cropping(to: CGRect(x: col*w+cut,y: row*h+cut,width: cw,height: ch)) else { throw RenderError(message: "拆分失败") }
+                let bytes = png(tile)
+                guard !bytes.isEmpty else { throw RenderError(message: "PNG 编码失败") }
+                output.append(bytes)
+            }
+        }
+        return output
+    }
+    static func locateFFmpeg() -> String {
+        ["/opt/homebrew/bin/ffmpeg","/usr/local/bin/ffmpeg","/usr/bin/ffmpeg"].first(where: { FileManager.default.isExecutableFile(atPath: $0) }) ?? ""
+    }
+    static func command(_ binary: String, args: [String], cwd: URL, log: URL) async throws {
+        let fm = FileManager.default
+        _ = fm.createFile(atPath: log.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: log)
+        defer { try? handle.close() }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: binary)
+        p.arguments = args
+        p.currentDirectoryURL = cwd
+        p.standardOutput = handle; p.standardError = handle
+        try p.run()
+        do {
+            while p.isRunning { try await Task.sleep(nanoseconds: 200_000_000) }
+        } catch {
+            if p.isRunning { p.terminate() }
+            throw error
+        }
+        guard p.terminationStatus == 0 else {
+            let detail = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+            throw RenderError(message: "\(URL(fileURLWithPath: binary).lastPathComponent) 失败：\(String(detail.suffix(4000)))")
+        }
+    }
+    static func run(frames: [Data], rife: String, model: String, ffmpeg: String, duration: Double, fps: Int, loop: Bool, name: String, report: @escaping @Sendable (String) async -> Void) async throws -> RIFEClipResult {
+        let fm = FileManager.default
+        guard frames.count >= 2 else { throw RenderError(message: "至少需要两张完整关键帧") }
+        guard fm.isExecutableFile(atPath: rife), fm.isExecutableFile(atPath: ffmpeg) else { throw RenderError(message: "请选择可执行的 RIFE 与 FFmpeg") }
+        let cwd = URL(fileURLWithPath: rife).deletingLastPathComponent()
+        let modelURL = cwd.appendingPathComponent(model)
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: modelURL.path, isDirectory: &isDirectory), isDirectory.boolValue else { throw RenderError(message: "找不到模型目录：\(modelURL.path)") }
+        let root = fm.temporaryDirectory.appendingPathComponent("StoryBloom-RIFE-"+UUID().uuidString)
+        let input = root.appendingPathComponent("keyframes"), output = root.appendingPathComponent("output")
+        try fm.createDirectory(at: input, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: output, withIntermediateDirectories: true)
+        let all = loop ? frames + [frames[0]] : frames
+        for (i,data) in all.enumerated() {
+            try Task.checkCancellation()
+            try data.write(to: input.appendingPathComponent(String(format:"%04d.png",i)))
+        }
+        let count = Int((duration*Double(fps)).rounded())
+        await report("正在运行 RIFE，目标 \(count) 帧…")
+        try await command(rife,args:["-i",input.path,"-o",output.path,"-m",modelURL.path,"-n",String(count),"-f","%08d.png"],cwd:cwd,log:root.appendingPathComponent("rife.log"))
+        let actual = try fm.contentsOfDirectory(at: output, includingPropertiesForKeys:nil).filter { $0.pathExtension.lowercased() == "png" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        guard actual.count == count else { throw RenderError(message:"RIFE 输出 \(actual.count) 帧，预期 \(count) 帧。请检查是否使用支持 -n 的 v4 模型。") }
+        // Rename to contiguous sequence independent of RIFE's numbering convention.
+        let sequence = root.appendingPathComponent("sequence")
+        try fm.createDirectory(at: sequence, withIntermediateDirectories:true)
+        for (i,url) in actual.enumerated() { try fm.moveItem(at:url,to:sequence.appendingPathComponent(String(format:"%08d.png",i))) }
+        await report("插帧完成，正在编码 MP4…")
+        let movie = root.appendingPathComponent("animation.mp4")
+        try await command(ffmpeg,args:["-y","-framerate",String(fps),"-start_number","0","-i",sequence.appendingPathComponent("%08d.png").path,"-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2","-c:v","libx264","-crf","18","-pix_fmt","yuv420p","-movflags","+faststart",movie.path],cwd:cwd,log:root.appendingPathComponent("ffmpeg.log"))
+        let data = try Data(contentsOf:movie)
+        guard !data.isEmpty else { throw RenderError(message:"输出视频为空") }
+        return RIFEClipResult(video:data,poster:frames[0],name:name,duration:Double(count)/Double(fps))
+    }
+}
+struct RIFEWorkbench: View {
+    let apply: (RIFEClipResult)->Void
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("rife.binary") private var rife = ""
+    @AppStorage("rife.model") private var model = "rife-v4.6"
+    @AppStorage("rife.ffmpeg") private var ffmpeg = ""
+    @State private var source: Data?
+    @State private var frames: [Data] = []
+    @State private var grid: RIFEGrid = .six
+    @State private var name = "绘本动作"
+    @State private var duration = 4.0
+    @State private var fps = 30
+    @State private var trim = 3.0
+    @State private var loop = false
+    @State private var busy = false
+    @State private var message = "导入多宫格原图，或直接导入完整关键帧。"
+    @State private var result: RIFEClipResult?
+    @State private var player: AVPlayer?
+    @State private var movieURL: URL?
+    @State private var task: Task<Void,Never>?
+    var body: some View {
+        VStack(alignment:.leading,spacing:12) {
+            Text("AI 关键帧动画 · RIFE").font(.title2.bold())
+            Text("本地神经网络插帧，不需要圈选人物或调整动作区域。").foregroundStyle(.secondary)
+            HStack(alignment:.top,spacing:18) {
+                VStack(alignment:.leading,spacing:10) {
+                    HStack {
+                        Button("导入宫格图",action:importGrid)
+                        Button("导入独立关键帧",action:importFrames)
+                    }.disabled(busy)
+                    if let player {
+                        VideoPlayer(player:player).frame(width:420,height:340)
+                    } else {
+                        ScrollView {
+                            LazyVGrid(columns:Array(repeating:GridItem(.flexible()),count:3),spacing:8) {
+                                ForEach(frames.indices,id:\.self) { i in
+                                    VStack {
+                                        if let image = NSImage(data:frames[i]) { Image(nsImage:image).resizable().scaledToFit().frame(height:105) }
+                                        Text("第 \(i+1) 帧").font(.caption)
+                                        HStack {
+                                            Button("←") { frames.swapAt(i,i-1); clearResult() }.disabled(i==0 || busy)
+                                            Button("→") { frames.swapAt(i,i+1); clearResult() }.disabled(i+1>=frames.count || busy)
+                                        }.buttonStyle(.borderless)
+                                    }
+                                }
+                            }
+                        }.frame(width:420,height:340)
+                    }
+                    Text("完整关键帧：\(frames.count) 张").font(.caption)
+                    if result != nil { Button("返回关键帧") { clearResult() } }
+                }
+                VStack(alignment:.leading,spacing:12) {
+                    Group {
+                        TextField("动画名称",text:$name)
+                        Picker("宫格排列",selection:$grid) { ForEach(RIFEGrid.allCases) { Text($0.rawValue).tag($0) } }.onChange(of:grid) { _ in resplit() }
+                        if source != nil {
+                            Text("边缘裁切：\(Int(trim)) px")
+                            Slider(value:$trim,in:0...15,step:1).onChange(of:trim) { _ in resplit() }
+                        }
+                        Picker("时长",selection:$duration) { ForEach([2.0,4.0,6.0,8.0,12.0,20.0],id:\.self) { Text("\(Int($0))秒").tag($0) } }
+                        Picker("帧率",selection:$fps) { ForEach([24,30,60],id:\.self) { Text("\($0) FPS").tag($0) } }.pickerStyle(.segmented)
+                        Toggle("首尾循环（补回第一帧）",isOn:$loop)
+                        Divider()
+                        Text("本地引擎设置（只需配置一次）").font(.headline)
+                        HStack { TextField("RIFE 程序",text:$rife); Button("选择") { chooseRIFE() } }
+                        TextField("模型文件夹名",text:$model)
+                        HStack { TextField("FFmpeg 程序",text:$ffmpeg); Button("选择") { if let url = pickFile() { ffmpeg = url.path } } }
+                        Button("自动查找 FFmpeg") { ffmpeg = RIFEStudioEngine.locateFFmpeg() }
+                    }.disabled(busy)
+                    Text(message).font(.caption).textSelection(.enabled)
+                    if busy { ProgressView(); Button("取消") { task?.cancel() } }
+                    Button("一键智能插帧",action:generate).buttonStyle(.borderedProminent).disabled(busy || frames.count<2 || rife.isEmpty || ffmpeg.isEmpty)
+                    if let result {
+                        Button("保存动画 MP4") { let p = NSSavePanel(); p.allowedContentTypes = [.mpeg4Movie]; p.nameFieldStringValue = result.name+".mp4"; if p.runModal() == .OK, let url = p.url { do { try result.video.write(to:url,options:.atomic); message="视频已保存" } catch { message=error.localizedDescription } } }
+                    }
+                }.frame(width:340)
+            }
+            HStack {
+                Button("关闭") { task?.cancel(); dismiss() }
+                Spacer()
+                Button("添加到绘本分镜") { if let result { apply(result); dismiss() } }.buttonStyle(.borderedProminent).disabled(result == nil || busy)
+            }
+        }.padding(20).frame(width:820,height:660)
+        .onAppear { if ffmpeg.isEmpty { ffmpeg = RIFEStudioEngine.locateFFmpeg() } }
+        .onDisappear { task?.cancel(); clearResult() }
+        .onChange(of:duration) { _ in clearResult() }
+        .onChange(of:fps) { _ in clearResult() }
+        .onChange(of:loop) { _ in clearResult() }
+    }
+    func pickFile() -> URL? {
+        let p = NSOpenPanel(); p.canChooseFiles=true; p.canChooseDirectories=false
+        return p.runModal() == .OK ? p.url : nil
+    }
+    func chooseRIFE() {
+        if let url = pickFile() { rife=url.path }
+    }
+    func importGrid() {
+        let p = NSOpenPanel(); p.allowedContentTypes=[.image]
+        if p.runModal() == .OK, let url=p.url {
+            do { source=try Data(contentsOf:url); name=url.deletingPathExtension().lastPathComponent; resplit() } catch { message=error.localizedDescription }
+        }
+    }
+    func resplit() {
+        guard let source else { return }
+        clearResult()
+        do { frames=try RIFEStudioEngine.split(source,grid:grid,trim:Int(trim)); message="请确认每格都是完整人物，不是单张图的碎片。" }
+        catch { frames=[]; message=error.localizedDescription }
+    }
+    func importFrames() {
+        let p=NSOpenPanel(); p.allowedContentTypes=[.image]; p.allowsMultipleSelection=true
+        guard p.runModal() == .OK else { return }
+        do {
+            let urls=p.urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            var images:[CGImage]=[]
+            for url in urls {
+                guard let src=CGImageSourceCreateWithURL(url as CFURL,nil), let cg=CGImageSourceCreateImageAtIndex(src,0,nil) else { throw RenderError(message:"无法读取 \(url.lastPathComponent)") }
+                images.append(cg)
+            }
+            guard let first=images.first, images.allSatisfy({$0.width==first.width && $0.height==first.height}) else { throw RenderError(message:"所有独立关键帧必须尺寸一致") }
+            clearResult(); source=nil; frames=images.map { RIFEStudioEngine.png($0) }; message="已按文件名排序，可调整顺序。"
+        } catch { message=error.localizedDescription }
+    }
+    func clearResult() {
+        player?.pause(); player=nil; result=nil
+        if let movieURL { try? FileManager.default.removeItem(at:movieURL) }; movieURL=nil
+    }
+    func generate() {
+        clearResult(); busy=true
+        let f=frames, r=rife, m=model, ff=ffmpeg, d=duration, rate=fps, repeatClip=loop, title=name
+        task=Task.detached {
+            do {
+                let clip=try await RIFEStudioEngine.run(frames:f,rife:r,model:m,ffmpeg:ff,duration:d,fps:rate,loop:repeatClip,name:title) { stage in
+                    await MainActor.run { message=stage }
+                }
+                try Task.checkCancellation()
+                let url=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".mp4")
+                try clip.video.write(to:url)
+                await MainActor.run { result=clip; movieURL=url; player=AVPlayer(url:url); player?.play(); busy=false; message="动画生成完成，可保存或添加到分镜。" }
+            } catch {
+                await MainActor.run { busy=false; message=error is CancellationError ? "已取消" : error.localizedDescription }
+            }
+        }
     }
 }
