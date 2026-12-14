@@ -74,6 +74,12 @@ struct Studio: View {
     @State private var showAnimation = false
     @State private var showRIFE = false
     @State private var showProduction = false
+    @State private var productionID = UUID()
+    @State private var showRecovery = false
+    @State private var draftList:[BloomDraftSummary] = []
+    @State private var editorReady = false
+    @State private var editorSaveTask:Task<Void,Never>?
+    @State private var editorSaveState = ""
     @State private var page: BloomPage = .create
     @State private var quickMode = true
     @AppStorage("storybloom.recentProjects") private var recentProjects = "[]"
@@ -99,14 +105,28 @@ struct Studio: View {
                     }
                     Text(status).font(.caption).textSelection(.enabled)
                     Spacer()
+                    Text(editorSaveState).font(.caption).foregroundStyle(.secondary)
                 }.padding(10)
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .onAppear { restoreEditor(); refreshDrafts() }
+        .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in persistEditor() }
+        .onDisappear { editorSaveTask?.cancel(); persistEditor() }
+        .onChange(of: editorFingerprint) { _ in scheduleEditorSave() }
+        .onChange(of: page) { _ in refreshDrafts() }
         .onChange(of: selection) { _ in playing = false }
-        .sheet(isPresented: $showProduction) {
-            ProductionWorkbench { generated in
-                scenes.append(contentsOf: generated)
+        .sheet(isPresented:$showRecovery,onDismiss:refreshDrafts) {
+            BloomRecoveryPane { recovered in
+                scenes.append(contentsOf:recovered); selection=recovered.first?.id
+                persistEditor(); page = .editor; showRecovery=false
+            }
+        }
+        .sheet(isPresented: $showProduction,onDismiss:refreshDrafts) {
+            ProductionWorkbench(draftID:productionID) { generated in
+                let existing=Set(scenes.map{$0.id})
+                scenes.append(contentsOf: generated.filter{!existing.contains($0.id)})
                 selection = generated.first?.id ?? selection
+                persistEditor()
                 status = "已导入 \(generated.count) 个制作完成的分镜"
                 page = .editor
                 showProduction = false
@@ -169,7 +189,7 @@ struct Studio: View {
                 quickMode = true; showRIFE = true
             }
             BloomLaunchCard(title: "制作完整绘本", subtitle: "输入故事 → 确认双语分镜 → 批量制作 → 导出", icon: "book.open") {
-                showProduction = true
+                productionID=UUID(); showProduction = true
             }
             DisclosureGroup("其他创作方式") {
                 Button("导入已有关键帧 / 宫格") { quickMode = false; showRIFE = true }
@@ -190,6 +210,7 @@ struct Studio: View {
                 BloomLaunchCard(title: "当前作品", subtitle: "\(scenes.count) 个分镜 · 继续编辑", icon: "film") { page = .editor }
                 Button("保存当前作品", action: saveProject)
             }
+            draftsPane
             Text("最近保存或打开的项目").font(.headline)
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
@@ -206,6 +227,57 @@ struct Studio: View {
             }
             Spacer()
         }.padding(28)
+    }
+    private var draftsPane:some View {
+        VStack(alignment:.leading,spacing:8) {
+            HStack {
+                Text("自动保存的故事").font(.headline)
+                Spacer()
+                Button("恢复旧动画缓存") { showRecovery=true }
+            }
+            ScrollView {
+                LazyVStack(alignment:.leading,spacing:8) {
+                    ForEach(draftList) { draft in
+                        HStack {
+                            VStack(alignment:.leading) {
+                                Text(draft.title).font(.headline).lineLimit(1)
+                                Text("\(draft.completed)/\(draft.total) 幕 · \(draft.updated.formatted(date:.abbreviated,time:.shortened))").font(.caption)
+                                if draft.total>0 { ProgressView(value:Double(draft.completed),total:Double(draft.total)) }
+                            }
+                            Spacer()
+                            Button("继续制作") { productionID=draft.id; showProduction=true }
+                            if let path=draft.moviePath {
+                                Button("播放成片") { NSWorkspace.shared.open(URL(fileURLWithPath:path)) }.disabled(!FileManager.default.fileExists(atPath:path))
+                                Button("文件位置") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:path)]) }.disabled(!FileManager.default.fileExists(atPath:path))
+                            }
+                        }.padding(10).background(Color.secondary.opacity(0.07)).cornerRadius(8)
+                    }
+                    if draftList.isEmpty { Text("暂无自动保存的故事").foregroundStyle(.secondary) }
+                }
+            }.frame(maxHeight:220)
+        }
+    }
+    private func refreshDrafts() { draftList=BloomDraftStore.list() }
+    private var editorFingerprint: String {
+        let data=(try? JSONEncoder().encode(Project(scenes:scenes,voice:voice,speech:speech))) ?? Data()
+        return SHA256.hash(data:data).map { String(format:"%02x",$0) }.joined()
+    }
+    private func restoreEditor() {
+        guard !editorReady else { return }
+        if let project=try? BloomDraftStore.readEditor() { scenes=project.scenes; voice=project.voice; speech=project.speech; selection=scenes.first?.id }
+        editorReady=true
+    }
+    private func scheduleEditorSave() {
+        guard editorReady else { return }
+        editorSaveTask?.cancel()
+        editorSaveTask=Task {
+            do { try await Task.sleep(nanoseconds:750_000_000); persistEditor() } catch {}
+        }
+    }
+    private func persistEditor() {
+        guard editorReady else { return }
+        do { try BloomDraftStore.writeEditor(Project(scenes:scenes,voice:voice,speech:speech)); editorSaveState="编辑器已自动保存" }
+        catch { editorSaveState="编辑器自动保存失败：\(error.localizedDescription)" }
     }
     private var recentPaths: [String] {
         (try? JSONDecoder().decode([String].self, from: Data(recentProjects.utf8))) ?? []
@@ -1782,7 +1854,17 @@ struct ProductionShot: Codable,Identifiable,Sendable {
     var english:String
     var chinese:String
     var seconds:Double
-    enum CodingKeys:String,CodingKey { case title,visual,action,english,chinese,seconds }
+    enum CodingKeys:String,CodingKey { case id,title,visual,action,english,chinese,seconds }
+    init(from decoder:Decoder) throws {
+        let c=try decoder.container(keyedBy:CodingKeys.self)
+        id=try c.decodeIfPresent(UUID.self,forKey:.id) ?? UUID()
+        title=try c.decode(String.self,forKey:.title)
+        visual=try c.decode(String.self,forKey:.visual)
+        action=try c.decode(String.self,forKey:.action)
+        english=try c.decode(String.self,forKey:.english)
+        chinese=try c.decode(String.self,forKey:.chinese)
+        seconds=try c.decode(Double.self,forKey:.seconds)
+    }
 }
 struct ProductionPlan: Codable,Sendable { var shots:[ProductionShot]; var cast:[BloomCastMember]? = nil }
 struct CachedStoryClip: Codable,Sendable { let video:Data; let poster:Data; let duration:Double }
@@ -1807,7 +1889,14 @@ enum ProductionCache {
     }
 }
 struct ProductionWorkbench: View {
+    let draftID:UUID
     let apply:([Scene])->Void
+    @State private var title="未命名绘本"
+    @State private var loaded=false
+    @State private var saveState="尚未保存"
+    @State private var lastMoviePath:String?
+    @State private var saveTask:Task<Void,Never>?
+    @State private var storageBlocked=false
     @Environment(\.dismiss) private var dismiss
     @AppStorage("storybloom.character") private var character="A little girl in pink pajamas, twin braids and flower hair clips, and a little boy with short hair in blue pajamas."
     @AppStorage("storybloom.style") private var style="Detailed watercolor children's picture book, soft pastel colors."
@@ -1854,7 +1943,7 @@ struct ProductionWorkbench: View {
     var body: some View {
         VStack(alignment:.leading,spacing:16) {
             Text("AI 故事工厂").font(.largeTitle.bold())
-            Text("从一个故事到完整的儿童英语动画").foregroundStyle(.secondary)
+            HStack { TextField("绘本名称",text:$title).font(.title3); Spacer(); Text(saveState).font(.caption).foregroundStyle(storageBlocked ? Color.orange : Color.secondary) }.disabled(busy)
             steps
             Divider()
             ScrollView {
@@ -1870,11 +1959,14 @@ struct ProductionWorkbench: View {
             Divider()
             footer
         }.padding(24).frame(minWidth:840,idealWidth:900,minHeight:660,idealHeight:730)
-        .onAppear { if ffmpeg.isEmpty { ffmpeg=RIFEStudioEngine.locateFFmpeg() } }
-        .onDisappear { task?.cancel(); cleanMovie() }
+        .onAppear { if ffmpeg.isEmpty { ffmpeg=RIFEStudioEngine.locateFFmpeg() }; restoreDraft() }
+        .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in _ = checkpoint() }
+        .onDisappear { task?.cancel(); saveTask?.cancel(); _ = checkpoint(); cleanMovie() }
+        .onChange(of: draftFingerprint) { _ in scheduleCheckpoint() }
         .sheet(isPresented:$showCastPicker) {
             BloomCastPicker(initial:cast) { selected in
-                cast=selected; plan=[]; generated=[:]; stage=0
+                cast=selected; plan=[]; generated=[:]; stage=0; lastMoviePath=nil
+                _ = checkpoint()
                 message="已选择 \(selected.count) 个固定角色，请重新规划分镜"
                 showCastPicker=false
             }
@@ -2040,7 +2132,8 @@ struct ProductionWorkbench: View {
     }
     private var footer: some View {
         HStack {
-            Button("关闭") { task?.cancel(); dismiss() }
+            Button("保存并关闭") { task?.cancel(); if checkpoint() { dismiss() } }
+            if storageBlocked { Button("重试保存") { _ = checkpoint() } }
             if stage>0 { Button("上一步") { stage-=1 }.disabled(busy) }
             Spacer()
             if stage==0 {
@@ -2050,11 +2143,56 @@ struct ProductionWorkbench: View {
             } else {
                 Button("开始制作 / 继续") { showProduceConfirmation=true }.buttonStyle(.borderedProminent).disabled(busy || plan.isEmpty || ordered.count==plan.count || key.isEmpty || !engineReady)
                 Button("生成并保存成片",action:preview).disabled(busy || ordered.isEmpty)
-                Button("导入已完成分镜") { apply(ordered); dismiss() }.disabled(busy || ordered.isEmpty)
+                Button("导入已完成分镜") { if checkpoint() { apply(ordered); dismiss() } }.disabled(busy || ordered.isEmpty)
             }
         }
     }
 
+    private var draftSnapshot:BloomDraft {
+        BloomDraft(id:draftID,title:title,story:story,desired:desired,stage:stage,plan:plan,cast:cast,reference:reference,referenceName:referenceName,character:character,style:style,hand:hand,imageModel:imageModel,textModel:textModel,format:format,compression:compression,maxRequests:maxRequests,trafficBudget:trafficBudget,completedIDs:Array(generated.keys).sorted{$0.uuidString<$1.uuidString},moviePath:lastMoviePath,updated:Date(timeIntervalSince1970:0))
+    }
+    private var draftFingerprint:String {
+        let encoder=JSONEncoder(); encoder.outputFormatting=[.sortedKeys]
+        let data=(try? encoder.encode(draftSnapshot)) ?? Data()
+        return SHA256.hash(data:data).map{String(format:"%02x",$0)}.joined()
+    }
+    private func scheduleCheckpoint() {
+        guard loaded else { return }
+        saveTask?.cancel()
+        saveTask=Task {
+            do { try await Task.sleep(nanoseconds:500_000_000); _ = checkpoint() } catch {}
+        }
+    }
+    @discardableResult private func checkpoint()->Bool {
+        guard loaded else { return false }
+        do {
+            var draft=draftSnapshot; draft.updated=Date()
+            // Save each completed asset separately before publishing its manifest.
+            for (id,scene) in generated { try BloomDraftStore.writeSceneIfMissing(scene,shotID:id,draftID:draftID) }
+            try BloomDraftStore.write(draft)
+            saveState="已自动保存 · "+Date().formatted(date:.omitted,time:.standard)
+            storageBlocked=false; return true
+        } catch { storageBlocked=true; saveState="自动保存失败：\(error.localizedDescription)"; return false }
+    }
+    private func restoreDraft() {
+        guard !loaded else { return }
+        if BloomDraftStore.exists(draftID) {
+            do {
+                let d=try BloomDraftStore.read(draftID)
+                title=d.title; story=d.story; desired=d.desired; plan=d.plan; cast=d.cast
+                reference=d.reference; referenceName=d.referenceName; character=d.character; style=d.style; hand=d.hand
+                imageModel=d.imageModel; textModel=d.textModel; format=d.format; compression=d.compression
+                maxRequests=d.maxRequests; trafficBudget=d.trafficBudget; lastMoviePath=d.moviePath
+                generated=[:]
+                for shot in plan {
+                    if let scene=try? BloomDraftStore.readScene(shot.id,draftID:draftID) { generated[shot.id]=scene }
+                }
+                stage=plan.isEmpty ? 0 : max(1,min(2,d.stage))
+                message="已恢复 \(generated.count)/\(plan.count) 幕，继续制作不会重复生成已完成分镜"
+            } catch { storageBlocked=true; saveState="读取项目失败：\(error.localizedDescription)"; message="原项目未覆盖，请关闭并检查文件"; return }
+        }
+        loaded=true; _ = checkpoint()
+    }
     func pickReference() {
         let p=NSOpenPanel(); p.allowedContentTypes=[.image]
         guard p.runModal() == .OK,let url=p.url,let data=try? Data(contentsOf:url),let src=CGImageSourceCreateWithData(data as CFData,nil),let cg=CGImageSourceCreateThumbnailAtIndex(src,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:1024,kCGImageSourceCreateThumbnailWithTransform:true] as CFDictionary) else { return }
@@ -2064,7 +2202,9 @@ struct ProductionWorkbench: View {
         let decoded=try JSONDecoder().decode(ProductionPlan.self,from:data)
         guard (1...60).contains(decoded.shots.count),decoded.shots.allSatisfy({$0.seconds.isFinite && (2...20).contains($0.seconds) && !$0.visual.isEmpty}) else { throw RenderError(message:"分镜数量、内容或时长无效（1–60幕，每幕2–20秒）") }
         if let savedCast=decoded.cast { cast=savedCast }; plan=decoded.shots; generated=[:]; stage=1; maxRequests=min(60,max(1,plan.count))
+        lastMoviePath=nil
         message="已规划 \(plan.count) 幕，请确认后批量生成"
+        _ = checkpoint()
     }
     func importPlan() {
         let p=NSOpenPanel(); p.allowedContentTypes=[.json]
@@ -2077,7 +2217,7 @@ struct ProductionWorkbench: View {
     }
     func makePlan() {
         let k=key,m=textModel,storyText=story,n=desired,c=castDescription,castImages=cast.map { $0.image }
-        guard !busy else { return }
+        guard !busy, checkpoint() else { return }
         startedAt=Date(); busy=true; message="正在连接 OpenAI，规划双语分镜…"
         task=Task {
             defer { busy=false }
@@ -2089,7 +2229,7 @@ struct ProductionWorkbench: View {
     }
     func produce() {
         let limit=maxRequests, budget=trafficBudget*1_000_000
-        guard !busy else { return }
+        guard !busy, checkpoint() else { return }
         guard FileManager.default.isExecutableFile(atPath:rife),FileManager.default.isExecutableFile(atPath:ffmpeg),FileManager.default.fileExists(atPath:URL(fileURLWithPath:rife).deletingLastPathComponent().appendingPathComponent(rifeModel).path) else { message="请先配置可用的 RIFE、模型与 FFmpeg"; return }
         let snapshot=plan,k=key,m=imageModel,c=castDescription,sty=style,fmt=format,q=compression,ref=reference,rb=rife,rm=rifeModel,ff=ffmpeg,selectedHand=hand
         let fixedRefs=cast.map { $0.image }
@@ -2109,10 +2249,15 @@ struct ProductionWorkbench: View {
                     var clip:CachedStoryClip
                     if let cached=ProductionCache.read(cacheKey) { clip=cached; message="复用素材：\(shot.title)" }
                     else {
-                        guard calls<limit,Double(bytes)<budget else { message="已达到本轮预算，保留已完成分镜，可继续下一轮"; return }
-                        calls+=1; message="正在出图：\(shot.title)"
-                        let (image,u,d)=try await CloudKeyframeAPI.generate(key:k,model:m,prompt:prompt,layout:.six,highResolution:false,reference:allRefs.first,outputFormat:fmt,compression:q,additionalReferences:Array(allRefs.dropFirst()))
-                        bytes+=u+d
+                        let image:Data
+                        if let saved=try? BloomDraftStore.readSource(cacheKey,draftID:draftID) { image=saved; message="复用已保存的关键帧：\(shot.title)" }
+                        else {
+                            guard calls<limit,Double(bytes)<budget else { message="已达到本轮预算，保留已完成分镜，可继续下一轮"; return }
+                            calls+=1; message="正在出图：\(shot.title)"
+                            let (data,u,d)=try await CloudKeyframeAPI.generate(key:k,model:m,prompt:prompt,layout:.six,highResolution:false,reference:allRefs.first,outputFormat:fmt,compression:q,additionalReferences:Array(allRefs.dropFirst()))
+                            image=data; bytes+=u+d
+                            try BloomDraftStore.writeSource(image,key:cacheKey,draftID:draftID)
+                        }
                         try Task.checkCancellation()
                         let frames=try RIFEStudioEngine.split(image,grid:.six)
                         let result=try await RIFEStudioEngine.run(frames:frames,rife:rb,model:rm,ffmpeg:ff,duration:shot.seconds,fps:30,loop:false,name:shot.title,quality:.hd,enhance:false) { stage in
@@ -2123,7 +2268,9 @@ struct ProductionWorkbench: View {
                     }
                     var scene=Scene(image:clip.poster,name:shot.title,english:shot.english,chinese:shot.chinese,duration:clip.duration,motion:.still)
                     scene.videoData=clip.video; scene.videoDuration=clip.duration
+                    scene.id=shot.id
                     generated[shot.id]=scene
+                    guard checkpoint() else { message="分镜已生成，但项目写入失败；请释放空间后重试保存。"; return }
                 }
                 message="全部分镜完成，可预览或导入主编辑器。"
             } catch { message=Task.isCancelled ? "已取消，保留已完成分镜" : "制作失败，已完成分镜仍保留：\(error.localizedDescription)" }
@@ -2166,7 +2313,7 @@ struct ProductionWorkbench: View {
                 try Task.checkCancellation()
                 await MainActor.run {
                     movieURL=url; player=AVPlayer(url:url); showMovie=true; player?.play()
-                    busy=false; previewProgress=0; message="成片已保存：\(url.path)"
+                    busy=false; previewProgress=0; lastMoviePath=url.path; _ = checkpoint(); message="成片已保存：\(url.path)"
                     NSWorkspace.shared.activateFileViewerSelecting([url])
                 }
             } catch {
@@ -2515,5 +2662,145 @@ private struct BloomStoragePane: View {
         var errors=0
         for url in BloomDisk.cacheFiles() { do { try FileManager.default.removeItem(at:url) } catch { errors+=1 } }
         refresh(); message=errors==0 ? "缓存清理完成" : "\(errors) 个缓存文件未能删除"
+    }
+}
+
+
+// MARK: - Durable story projects, separate from disposable cache
+struct BloomDraft: Codable {
+    let id:UUID
+    var title:String
+    var story:String
+    var desired:Int
+    var stage:Int
+    var plan:[ProductionShot]
+    var cast:[BloomCastMember]
+    var reference:Data?
+    var referenceName:String
+    var character:String
+    var style:String
+    var hand:String
+    var imageModel:String
+    var textModel:String
+    var format:String
+    var compression:Int
+    var maxRequests:Int
+    var trafficBudget:Double
+    var completedIDs:[UUID]
+    var moviePath:String?
+    var updated:Date
+}
+struct BloomDraftSummary:Identifiable {
+    let id:UUID
+    let title:String
+    let completed:Int
+    let total:Int
+    let moviePath:String?
+    let updated:Date
+}
+enum BloomDraftStore {
+    static var root:URL { FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("StoryBloom/Projects",isDirectory:true) }
+    static func folder(_ id:UUID)->URL { root.appendingPathComponent(id.uuidString,isDirectory:true) }
+    static func prepare(_ id:UUID) throws {
+        try FileManager.default.createDirectory(at:folder(id),withIntermediateDirectories:true)
+    }
+    static func exists(_ id:UUID)->Bool { FileManager.default.fileExists(atPath:folder(id).appendingPathComponent("draft.json").path) }
+    static func read(_ id:UUID)throws->BloomDraft {
+        try JSONDecoder().decode(BloomDraft.self,from:Data(contentsOf:folder(id).appendingPathComponent("draft.json")))
+    }
+    static func write(_ draft:BloomDraft)throws {
+        try prepare(draft.id)
+        try JSONEncoder().encode(draft).write(to:folder(draft.id).appendingPathComponent("draft.json"),options:.atomic)
+    }
+    static func sceneURL(_ shot:UUID,draftID:UUID)->URL { folder(draftID).appendingPathComponent("scene-"+shot.uuidString+".json") }
+    static func writeSceneIfMissing(_ scene:Scene,shotID:UUID,draftID:UUID)throws {
+        try prepare(draftID)
+        let url=sceneURL(shotID,draftID:draftID)
+        if FileManager.default.fileExists(atPath:url.path) { return }
+        try JSONEncoder().encode(scene).write(to:url,options:.atomic)
+    }
+    static func readScene(_ shot:UUID,draftID:UUID)throws->Scene {
+        try JSONDecoder().decode(Scene.self,from:Data(contentsOf:sceneURL(shot,draftID:draftID)))
+    }
+    static func sourceURL(_ key:String,draftID:UUID)->URL { folder(draftID).appendingPathComponent("source-"+key+".image") }
+    static func writeSource(_ data:Data,key:String,draftID:UUID)throws {
+        try prepare(draftID); try data.write(to:sourceURL(key,draftID:draftID),options:.atomic)
+    }
+    static func readSource(_ key:String,draftID:UUID)throws->Data { try Data(contentsOf:sourceURL(key,draftID:draftID)) }
+    static func list()->[BloomDraftSummary] {
+        let urls=(try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)) ?? []
+        return urls.compactMap { url -> BloomDraftSummary? in
+            guard let id=UUID(uuidString:url.lastPathComponent),let draft=try? read(id) else { return nil }
+            let count=draft.plan.filter{FileManager.default.fileExists(atPath:sceneURL($0.id,draftID:id).path)}.count
+            return BloomDraftSummary(id:id,title:draft.title,completed:count,total:draft.plan.count,moviePath:draft.moviePath,updated:draft.updated)
+        }.sorted{$0.updated>$1.updated}
+    }
+    static func writeEditor(_ project:Project)throws {
+        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+        try JSONEncoder().encode(project).write(to:root.appendingPathComponent("editor-autosave.storybloom"),options:.atomic)
+    }
+    static func readEditor()throws->Project {
+        try JSONDecoder().decode(Project.self,from:Data(contentsOf:root.appendingPathComponent("editor-autosave.storybloom")))
+    }
+}
+private struct BloomRecoveryPane:View {
+    let apply:([Scene])->Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var urls:[URL]=[]
+    @State private var selected:Set<URL>=[]
+    @State private var message=""
+    var body:some View {
+        VStack(alignment:.leading,spacing:12) {
+            Text("恢复历史动画").font(.title2.bold())
+            Text("旧缓存只包含动画、封面和时长，可能无法恢复原故事、字幕和顺序。恢复不调用 AI。").foregroundStyle(.secondary)
+            List(urls,id:\.self) { url in
+                HStack {
+                    Toggle("",isOn:Binding(get:{selected.contains(url)},set:{ if $0 { selected.insert(url) } else { selected.remove(url) } })).labelsHidden()
+                    VStack(alignment:.leading) {
+                        Text(url.deletingPathExtension().lastPathComponent.prefix(12)+"…")
+                        Text((try? url.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate)?.formatted() ?? "未知时间").font(.caption)
+                    }
+                    Spacer()
+                    Button("另存 MP4") { saveClip(url) }
+                }
+            }
+            Text(message).font(.caption).textSelection(.enabled)
+            HStack {
+                Button("关闭") { dismiss() }; Spacer()
+                Button("全选") { selected=Set(urls) }
+                Button("恢复到视频编辑器") { recover() }.buttonStyle(.borderedProminent).disabled(selected.isEmpty)
+            }
+        }.padding(20).frame(width:700,height:520)
+        .onAppear {
+            urls=BloomDisk.cacheFiles().sorted {
+                let a=(try? $0.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let b=(try? $1.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return a<b
+            }
+        }
+    }
+    private func decode(_ url:URL)throws->CachedStoryClip {
+        let clip=try JSONDecoder().decode(CachedStoryClip.self,from:Data(contentsOf:url))
+        guard !clip.video.isEmpty,clip.duration.isFinite,clip.duration>0 else { throw RenderError(message:"缓存视频无效") }
+        return clip
+    }
+    private func saveClip(_ url:URL) {
+        do {
+            let clip=try decode(url)
+            let panel=NSSavePanel(); panel.allowedContentTypes=[.mpeg4Movie]; panel.nameFieldStringValue="Recovered-"+String(url.lastPathComponent.prefix(12))+".mp4"
+            guard panel.runModal()==.OK,let target=panel.url else { return }
+            try clip.video.write(to:target,options:.atomic)
+            NSWorkspace.shared.activateFileViewerSelecting([target]); message="已保存："+target.path
+        } catch { message=error.localizedDescription }
+    }
+    private func recover() {
+        do {
+            let recovered=try urls.filter{selected.contains($0)}.enumerated().map { index,url -> Scene in
+                let clip=try decode(url)
+                var scene=Scene(image:clip.poster,name:"恢复动画 \(index+1)",duration:clip.duration,motion:.still)
+                scene.videoData=clip.video; scene.videoDuration=clip.duration; return scene
+            }
+            apply(recovered)
+        } catch { message="恢复失败："+error.localizedDescription }
     }
 }
