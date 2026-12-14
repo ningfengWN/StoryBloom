@@ -380,7 +380,12 @@ enum Renderer {
     static let width = 1080, height = 1920, fps: Int32 = 30
     static func run(_ scenes: [Scene], voice: String, speech: Bool, output: URL, progress: @escaping (Double)->Void) async throws {
         let fm = FileManager.default
-        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = fm.temporaryDirectory.appendingPathComponent("StoryBloom-Render-"+UUID().uuidString)
+        let seconds = scenes.reduce(0.0) { $0 + $1.duration }
+        let clipBytes = scenes.reduce(Int64(0)) { $0 + Int64($1.videoData?.count ?? 0) }
+        let estimated = Int64(max(0,seconds)*2_500_000) + clipBytes + 512_000_000
+        try BloomDisk.require(estimated,at:fm.temporaryDirectory)
+        try BloomDisk.require(Int64(max(0,seconds)*850_000)+64_000_000,at:output.deletingLastPathComponent())
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: dir) }
         var lengths = [Int](), audio = [URL?]()
@@ -398,6 +403,7 @@ enum Renderer {
         }
         let temp = dir.appendingPathComponent("silent.mp4")
         let writer = try AVAssetWriter(outputURL: temp, fileType: .mp4)
+        defer { if writer.status == .writing { writer.cancelWriting() } }
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height, AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 5_000_000]])
         input.expectsMediaDataInRealTime = false
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height, kCVPixelBufferCGImageCompatibilityKey as String: true, kCVPixelBufferCGBitmapContextCompatibilityKey as String: true])
@@ -989,6 +995,9 @@ enum RIFEStudioEngine {
             try data.write(to: input.appendingPathComponent(String(format:"%04d.png",i)))
         }
         let count = Int((duration*Double(fps)).rounded())
+        let largest = frames.map { Int64($0.count) }.max() ?? 0
+        let estimated = largest * Int64(max(1,count)) * 2 + 512_000_000
+        try BloomDisk.require(estimated,at:fm.temporaryDirectory)
         await report("正在运行 RIFE，目标 \(count) 帧…")
         try await command(rife,args:["-i",input.path,"-o",output.path,"-m",modelURL.path,"-n",String(count),"-f","%08d.png"],cwd:cwd,log:root.appendingPathComponent("rife.log"))
         let actual = try fm.contentsOfDirectory(at: output, includingPropertiesForKeys:nil).filter { $0.pathExtension.lowercased() == "png" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
@@ -1835,6 +1844,7 @@ struct ProductionWorkbench: View {
     @State private var task:Task<Void,Never>?
     @State private var showMovie=false
     @State private var movieURL:URL?
+    @State private var previewProgress=0.0
     @State private var player:AVPlayer?
     var ordered:[Scene] { plan.compactMap { generated[$0.id] } }
     private var engineReady: Bool {
@@ -1878,7 +1888,17 @@ struct ProductionWorkbench: View {
             Button("取消",role:.cancel) { message="已取消制作" }
         } message: { Text("本轮最多 \(maxRequests) 次图片请求，缓存命中无需重复出图。") }
         .sheet(isPresented:$showMovie,onDismiss:cleanMovie) {
-            VStack { if let player { VideoPlayer(player:player).frame(width:400,height:560) }; Button("关闭") { showMovie=false } }.padding()
+            VStack(spacing:12) {
+                if let player { VideoPlayer(player:player).frame(width:400,height:560) }
+                if let movieURL {
+                    Text(movieURL.path).font(.caption).textSelection(.enabled).lineLimit(2)
+                    HStack {
+                        Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([movieURL]) }
+                        Button("另存为 MP4") { saveMovieCopy(movieURL) }.buttonStyle(.borderedProminent)
+                        Button("关闭") { showMovie=false }
+                    }
+                }
+            }.padding()
         }
     }
     private var steps: some View {
@@ -2008,6 +2028,7 @@ struct ProductionWorkbench: View {
             VStack(alignment:.leading,spacing:5) {
                 Text(message).font(.callout).textSelection(.enabled)
                 if busy {
+                    if previewProgress > 0 { ProgressView(value:previewProgress) }
                     TimelineView(.periodic(from:.now,by:1)) { context in
                         Text("已运行 \(max(0,Int(context.date.timeIntervalSince(startedAt)))) 秒").font(.caption).foregroundStyle(.secondary)
                     }
@@ -2028,7 +2049,7 @@ struct ProductionWorkbench: View {
                 Button("确认分镜，下一步") { stage=2 }.buttonStyle(.borderedProminent).disabled(busy || plan.isEmpty)
             } else {
                 Button("开始制作 / 继续") { showProduceConfirmation=true }.buttonStyle(.borderedProminent).disabled(busy || plan.isEmpty || ordered.count==plan.count || key.isEmpty || !engineReady)
-                Button("完整预览",action:preview).disabled(busy || ordered.isEmpty)
+                Button("生成并保存成片",action:preview).disabled(busy || ordered.isEmpty)
                 Button("导入已完成分镜") { apply(ordered); dismiss() }.disabled(busy || ordered.isEmpty)
             }
         }
@@ -2110,21 +2131,49 @@ struct ProductionWorkbench: View {
     }
     func cleanMovie() {
         player?.pause(); player=nil
-        if let movieURL { try? FileManager.default.removeItem(at:movieURL) }
         movieURL=nil
     }
+    func saveMovieCopy(_ source:URL) {
+        let panel=NSSavePanel(); panel.allowedContentTypes=[.mpeg4Movie]; panel.nameFieldStringValue=source.lastPathComponent
+        guard panel.runModal()==.OK, let target=panel.url, target != source else { return }
+        do {
+            let fm=FileManager.default
+            if fm.fileExists(atPath:target.path) {
+                let staging=target.deletingLastPathComponent().appendingPathComponent(".StoryBloom-"+UUID().uuidString+".mp4")
+                defer { try? fm.removeItem(at:staging) }
+                try fm.copyItem(at:source,to:staging)
+                _ = try fm.replaceItemAt(target,withItemAt:staging)
+            } else { try fm.copyItem(at:source,to:target) }
+            message="已另存：\(target.path)"
+            NSWorkspace.shared.activateFileViewerSelecting([target])
+        } catch { message="另存失败：\(Renderer.diagnostic(error))" }
+    }
     func preview() {
+        guard !busy, !ordered.isEmpty else { return }
+        let panel=NSSavePanel()
+        panel.allowedContentTypes=[.mpeg4Movie]
+        panel.nameFieldStringValue="StoryBloom-"+DateFormatter.localizedString(from:Date(),dateStyle:.short,timeStyle:.short).replacingOccurrences(of:"/",with:"-").replacingOccurrences(of:":",with:"-")+".mp4"
+        panel.directoryURL=FileManager.default.urls(for:.moviesDirectory,in:.userDomainMask).first
+        guard panel.runModal()==.OK,let url=panel.url else { message="已取消保存，分镜仍保留"; return }
         cleanMovie()
-        let scenes=ordered, url=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".mp4")
-        startedAt=Date(); busy=true; message="正在合成完整预览…"
+        let scenes=ordered
+        startedAt=Date(); busy=true; previewProgress=0; message="正在合成并保存视频…"
         task=Task.detached {
             do {
-                try await Renderer.run(scenes,voice:"Samantha",speech:true,output:url) { _ in }
+                try await Renderer.run(scenes,voice:"Samantha",speech:true,output:url) { value in
+                    DispatchQueue.main.async { previewProgress=value }
+                }
                 try Task.checkCancellation()
-                await MainActor.run { movieURL=url; player=AVPlayer(url:url); showMovie=true; player?.play(); busy=false; message="完整预览已生成" }
+                await MainActor.run {
+                    movieURL=url; player=AVPlayer(url:url); showMovie=true; player?.play()
+                    busy=false; previewProgress=0; message="成片已保存：\(url.path)"
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                }
             } catch {
-                try? FileManager.default.removeItem(at:url)
-                await MainActor.run { busy=false; message=error is CancellationError ? "已取消" : Renderer.diagnostic(error) }
+                await MainActor.run {
+                    busy=false; previewProgress=0
+                    message=Task.isCancelled ? "已取消，分镜仍保留" : "合成失败，分镜仍保留：\(Renderer.diagnostic(error))"
+                }
             }
         }
     }
@@ -2235,6 +2284,7 @@ struct BloomSettingsPane: View {
                         }
                     }.padding(8)
                 }
+                BloomStoragePane()
                 GroupBox("默认画质与流量") {
                     VStack(alignment: .leading, spacing: 10) {
                         Picker("快速动画帧率", selection: $fps) { Text("24 FPS").tag(24); Text("30 FPS").tag(30); Text("60 FPS").tag(60) }
@@ -2409,5 +2459,61 @@ private struct ProductionEditableRow: View {
             }
             if locked { Text("已完成的分镜暂不修改，请重新规划后再制作。").font(.caption).foregroundStyle(.secondary) }
         }.padding(14).background(Color.secondary.opacity(0.07)).cornerRadius(12).disabled(locked)
+    }
+}
+
+
+// MARK: - Local storage diagnostics
+enum BloomDisk {
+    static func available(at url:URL)->Int64? {
+        let values=try? url.resourceValues(forKeys:[.volumeAvailableCapacityKey])
+        return values?.volumeAvailableCapacity.map { Int64($0) }
+    }
+    static func format(_ bytes:Int64)->String {
+        ByteCountFormatter.string(fromByteCount:bytes,countStyle:.file)
+    }
+    static func require(_ bytes:Int64,at url:URL) throws {
+        if let free=available(at:url),free<bytes {
+            throw RenderError(message:"磁盘空间不足：可用 \(format(free))，本次预计至少需要 \(format(bytes))。请释放空间或减少动画时长。位置：\(url.path)")
+        }
+    }
+    static func cacheFiles()->[URL] {
+        guard let dir=try? ProductionCache.directory() else { return [] }
+        return ((try? FileManager.default.contentsOfDirectory(at:dir,includingPropertiesForKeys:[.isRegularFileKey,.fileSizeKey],options:[.skipsHiddenFiles])) ?? []).filter { url in
+            let name=url.deletingPathExtension().lastPathComponent
+            return url.pathExtension=="json" && name.count==64 && name.allSatisfy { $0.isHexDigit } && (try? url.resourceValues(forKeys:[.isRegularFileKey]).isRegularFile)==true
+        }
+    }
+    static func cacheSize()->Int64 {
+        cacheFiles().reduce(Int64(0)) { total,url in total+Int64((try? url.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0) }
+    }
+}
+private struct BloomStoragePane: View {
+    @State private var free:Int64?=nil
+    @State private var cached:Int64=0
+    @State private var message=""
+    var body:some View {
+        GroupBox("磁盘空间与动画缓存") {
+            VStack(alignment:.leading,spacing:10) {
+                Text("本地临时目录可用：\(free.map { BloomDisk.format($0) } ?? "未知")")
+                Text("故事动画缓存：\(BloomDisk.format(cached))")
+                HStack {
+                    Button("刷新",action:refresh)
+                    Button("打开缓存文件夹") { if let url=try? ProductionCache.directory() { NSWorkspace.shared.open(url) } }
+                    Button("清理动画缓存",role:.destructive,action:clear)
+                }
+                Text("只清理可重新生成的故事动画缓存，不删除角色素材、已保存项目或成片。清理后再次生成可能产生 API 费用。").font(.caption).foregroundStyle(.secondary)
+                Text(message).font(.caption)
+            }.padding(8)
+        }.onAppear(perform:refresh)
+    }
+    private func refresh() { free=BloomDisk.available(at:FileManager.default.temporaryDirectory); cached=BloomDisk.cacheSize() }
+    private func clear() {
+        let alert=NSAlert(); alert.messageText="清理动画缓存？"; alert.informativeText="已保存的作品及角色素材不会删除，但缓存动画需要重新生成。"
+        alert.addButton(withTitle:"清理"); alert.addButton(withTitle:"取消")
+        guard alert.runModal()==.alertFirstButtonReturn else { return }
+        var errors=0
+        for url in BloomDisk.cacheFiles() { do { try FileManager.default.removeItem(at:url) } catch { errors+=1 } }
+        refresh(); message=errors==0 ? "缓存清理完成" : "\(errors) 个缓存文件未能删除"
     }
 }
