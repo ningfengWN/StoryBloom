@@ -450,7 +450,9 @@ struct Studio: View {
 struct RenderError: LocalizedError { let message: String; var errorDescription: String? { message } }
 enum Renderer {
     static let width = 1080, height = 1920, fps: Int32 = 30
-    static func run(_ scenes: [Scene], voice: String, speech: Bool, output: URL, progress: @escaping (Double)->Void) async throws {
+    static func run(_ scenes: [Scene], voice: String, speech: Bool, output: URL, canvas: String = "9:16", fill: Bool = true, storySubtitles: Bool = true, softTransitions: Bool = false, progress: @escaping (Double)->Void) async throws {
+        let width = canvas == "16:9" ? 1920 : 1080
+        let height = canvas == "9:16" ? 1920 : 1080
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent("StoryBloom-Render-"+UUID().uuidString)
         let seconds = scenes.reduce(0.0) { $0 + $1.duration }
@@ -505,7 +507,7 @@ enum Renderer {
                 while !input.isReadyForMoreMediaData { if writer.status == .failed || writer.status == .cancelled { throw writer.error ?? RenderError(message: "编码中断") }; try await Task.sleep(nanoseconds: 5_000_000) }
                 let clipFrame: CGImage?
                 if let clip {
-                    let t = min(max(0, clipDuration - 0.001), (Double(n)/Double(fps)).truncatingRemainder(dividingBy: clipDuration))
+                    let t = min(max(0, clipDuration - 1.0/Double(fps)), Double(n)/Double(fps))
                     clipFrame = try clip.copyCGImage(at: CMTime(seconds: t, preferredTimescale: 60000), actualTime: nil)
                 } else { clipFrame = nil }
                 try autoreleasepool {
@@ -516,7 +518,9 @@ enum Renderer {
                     c.setFillColor(CGColor(gray: 0, alpha: 1)); c.fill(CGRect(x: 0,y: 0,width:w,height:h)); c.interpolationQuality = .high
                     let zoom: CGFloat = scene.motion == .zoomIn ? 1+0.08*p : scene.motion == .zoomOut ? 1.08-0.08*p : scene.motion == .pan ? 1.12 : 1
                     let animated = clipFrame ?? animationEngine?.frame(seconds: Double(n)/Double(fps)) ?? cg
-                    let scale = (clipFrame == nil ? max(w/CGFloat(animated.width),h/CGFloat(animated.height)) : min(w/CGFloat(animated.width),h/CGFloat(animated.height)))*zoom
+                    let cover = max(w/CGFloat(animated.width),h/CGFloat(animated.height))
+                    let contain = min(w/CGFloat(animated.width),h/CGFloat(animated.height))
+                    let scale = (fill || clipFrame == nil ? cover : contain)*zoom
                     let iw = CGFloat(animated.width)*scale, ih = CGFloat(animated.height)*scale
                     let x = (w-iw)/2 + (scene.motion == .pan ? (p-0.5)*w*0.09 : 0) + (scene.sway == true ? sin(p*2*CGFloat.pi)*w*0.008 : 0)
                     c.draw(animated, in: CGRect(x:x,y:(h-ih)/2,width:iw,height:ih))
@@ -528,10 +532,16 @@ enum Renderer {
                     }
                     if !scene.english.isEmpty || !scene.chinese.isEmpty {
                         let para = NSMutableParagraphStyle(); para.alignment = .center; para.lineBreakMode = .byWordWrapping
-                        let text = NSMutableAttributedString(string: scene.english, attributes: [.font:NSFont.systemFont(ofSize: 56,weight:.semibold),.foregroundColor:NSColor.white,.paragraphStyle:para])
-                        if !scene.chinese.isEmpty { text.append(NSAttributedString(string: (scene.english.isEmpty ? "" : "\n") + scene.chinese, attributes: [.font:NSFont.systemFont(ofSize: 44),.foregroundColor:NSColor.white,.paragraphStyle:para])) }
+                        let subtitleColor = storySubtitles ? NSColor(calibratedRed:0.27,green:0.19,blue:0.22,alpha:1) : NSColor.white
+                        let text = NSMutableAttributedString(string: scene.english, attributes: [.font:NSFont.systemFont(ofSize: 56,weight:.semibold),.foregroundColor:subtitleColor,.paragraphStyle:para])
+                        if !scene.chinese.isEmpty { text.append(NSAttributedString(string: (scene.english.isEmpty ? "" : "\n") + scene.chinese, attributes: [.font:NSFont.systemFont(ofSize: 44),.foregroundColor:subtitleColor,.paragraphStyle:para])) }
                         let boxWidth = w-100; let bounds = text.boundingRect(with: CGSize(width:boxWidth-50,height:h*0.45),options:[.usesLineFragmentOrigin,.usesFontLeading]); let bh = min(h*0.45,ceil(bounds.height)+48)
-                        c.setFillColor(CGColor(gray:0,alpha:0.68)); c.fill(CGRect(x:50,y:h*0.06,width:boxWidth,height:bh)); text.draw(with:CGRect(x:75,y:h*0.06+24,width:boxWidth-50,height:bh-48),options:[.usesLineFragmentOrigin,.usesFontLeading])
+                        let cardRect = CGRect(x:50,y:h*0.06,width:boxWidth,height:bh)
+                        if storySubtitles {
+                            c.setFillColor(CGColor(red:1,green:0.97,blue:0.92,alpha:0.94))
+                            c.addPath(CGPath(roundedRect:cardRect,cornerWidth:24,cornerHeight:24,transform:nil)); c.fillPath()
+                        } else { c.setFillColor(CGColor(gray:0,alpha:0.68)); c.fill(cardRect) }
+                         text.draw(with:CGRect(x:75,y:h*0.06+24,width:boxWidth-50,height:bh-48),options:[.usesLineFragmentOrigin,.usesFontLeading])
                     }
                     if let effect = scene.effect, !effect.isEmpty {
                         for j in 0..<7 {
@@ -548,8 +558,8 @@ enum Renderer {
                         }
                     }
                     NSGraphicsContext.restoreGraphicsState()
-                    if scene.fade == true {
-                        let alpha = max(0, 1 - min(p, 1-p)*12)
+                    if scene.fade == true || softTransitions {
+                        let alpha = max(0, 1 - min(p, 1-p)*12) * (softTransitions ? 0.5 : 1)
                         c.setFillColor(CGColor(gray:0,alpha:alpha)); c.fill(CGRect(x:0,y:0,width:w,height:h))
                     }
                     guard adaptor.append(pixel, withPresentationTime: CMTime(value:Int64(frame),timescale:fps)) else { throw writer.error ?? RenderError(message: "写入视频帧失败") }
@@ -1897,6 +1907,13 @@ struct ProductionWorkbench: View {
     @State private var lastMoviePath:String?
     @State private var saveTask:Task<Void,Never>?
     @State private var storageBlocked=false
+    @State private var preset:BloomProductionQuality = .storybook
+    @State private var canvas="9:16"
+    @State private var fillCanvas=true
+    @State private var softTransitions=false
+    @State private var singlePreview=false
+    @State private var tempPreviewURL:URL?
+    @State private var remakeID:UUID?
     @Environment(\.dismiss) private var dismiss
     @AppStorage("storybloom.character") private var character="A little girl in pink pajamas, twin braids and flower hair clips, and a little boy with short hair in blue pajamas."
     @AppStorage("storybloom.style") private var style="Detailed watercolor children's picture book, soft pastel colors."
@@ -2087,9 +2104,10 @@ struct ProductionWorkbench: View {
             if !engineReady {
                 Label("本地引擎未配置完成。请展开下面的设置检查。",systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
             }
+            qualityPane
             GroupBox("本轮制作预算") {
                 VStack(alignment:.leading,spacing:8) {
-                    Stepper("最多图片请求：\(maxRequests) 次",value:$maxRequests,in:1...60)
+                    Stepper("最多图片请求：\(maxRequests) 次",value:$maxRequests,in:1...720)
                     TextField("每次图片预估费用（美元，可选）",text:$perRequestCost)
                     if let cost=Double(perRequestCost),cost.isFinite,cost>=0 { Text("图片预算约 $\(cost*Double(maxRequests),specifier:"%.2f")").font(.caption) }
                     Text("流量预算：\(Int(trafficBudget)) MB（软限制）")
@@ -2107,12 +2125,57 @@ struct ProductionWorkbench: View {
             }
             ForEach(Array(plan.enumerated()),id:\.element.id) { entry in
                 HStack(alignment:.top) {
-                    ProductionShotRow(number:entry.offset+1,shot:entry.element,scene:generated[entry.element.id])
+                    VStack(alignment:.leading) {
+                        ProductionShotRow(number:entry.offset+1,shot:entry.element,scene:generated[entry.element.id])
+                        if let scene=generated[entry.element.id] {
+                            let notes=BloomDraftStore.readQualityNotes(entry.element.id,draftID:draftID)
+                            if !notes.isEmpty {
+                                DisclosureGroup("质量检查 · \(notes.count) 项提示") {
+                                    ForEach(Array(notes.enumerated()),id:\.offset) { note in Text(note.element).font(.caption).foregroundStyle(.orange) }
+                                }
+                            }
+                            HStack {
+                                Button("预览本幕") { previewShot(scene) }
+                                Button("重新制作本幕") { confirmRemake(entry.element.id) }
+                            }.disabled(busy)
+                        }
+                    }
                     if activeShot == entry.element.id && busy { ProgressView().controlSize(.small) }
                 }
             }
             Text("本轮图片请求 \(calls)/\(maxRequests) · 已统计正文 \(Double(bytes)/1_000_000,specifier:"%.2f") MB").font(.caption)
         }
+    }
+    private var qualityPane:some View {
+        GroupBox("制作质量") {
+            VStack(alignment:.leading,spacing:10) {
+                ForEach(BloomProductionQuality.allCases) { item in
+                    Button {
+                        preset=item
+                        maxRequests=max(1,min(720,estimatedRequests))
+                    } label: {
+                        HStack {
+                            Image(systemName:preset == item ? "checkmark.circle.fill" : "circle").foregroundStyle(.pink)
+                            VStack(alignment:.leading,spacing:3) {
+                                Text(item.rawValue).font(.headline)
+                                Text(item.detail).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }.padding(10).background(preset == item ? Color.pink.opacity(0.13) : Color.secondary.opacity(0.06)).cornerRadius(8)
+                    }.buttonStyle(.plain)
+                }
+                Text("未完成分镜最多预计 \(estimatedRequests) 次图片请求；复用已保存素材时更少。").font(.caption)
+                if preset != .quick { Text("另外每幕尝试一次 AI 视觉审查，另行计费；异常仅提示，不自动重绘。").font(.caption).foregroundStyle(.secondary) }
+                Picker("成片比例",selection:$canvas) { Text("9:16 竖屏").tag("9:16"); Text("16:9 横屏").tag("16:9"); Text("1:1 方形").tag("1:1") }
+                Toggle("铺满画面（可能裁切边缘）",isOn:$fillCanvas)
+                Toggle("柔和淡入淡出",isOn:$softTransitions)
+                Text("成片比例、铺满和转场可直接作用于旧动画，无需再次出图。").font(.caption).foregroundStyle(.secondary)
+            }.padding(8).disabled(busy)
+        }
+    }
+    private var estimatedRequests:Int {
+        let pending=plan.filter{generated[$0.id] == nil}
+        return pending.reduce(0) { $0+preset.requests(for:$1.action) }
     }
     private var statusPane: some View {
         HStack(alignment:.top,spacing:10) {
@@ -2149,7 +2212,7 @@ struct ProductionWorkbench: View {
     }
 
     private var draftSnapshot:BloomDraft {
-        BloomDraft(id:draftID,title:title,story:story,desired:desired,stage:stage,plan:plan,cast:cast,reference:reference,referenceName:referenceName,character:character,style:style,hand:hand,imageModel:imageModel,textModel:textModel,format:format,compression:compression,maxRequests:maxRequests,trafficBudget:trafficBudget,completedIDs:Array(generated.keys).sorted{$0.uuidString<$1.uuidString},moviePath:lastMoviePath,updated:Date(timeIntervalSince1970:0))
+        BloomDraft(id:draftID,title:title,story:story,desired:desired,stage:stage,plan:plan,cast:cast,reference:reference,referenceName:referenceName,character:character,style:style,hand:hand,imageModel:imageModel,textModel:textModel,format:format,compression:compression,maxRequests:maxRequests,trafficBudget:trafficBudget,completedIDs:Array(generated.keys).sorted{$0.uuidString<$1.uuidString},moviePath:lastMoviePath,updated:Date(timeIntervalSince1970:0),qualityPreset:preset.rawValue,canvas:canvas,fillCanvas:fillCanvas,softTransitions:softTransitions)
     }
     private var draftFingerprint:String {
         let encoder=JSONEncoder(); encoder.outputFormatting=[.sortedKeys]
@@ -2183,6 +2246,8 @@ struct ProductionWorkbench: View {
                 reference=d.reference; referenceName=d.referenceName; character=d.character; style=d.style; hand=d.hand
                 imageModel=d.imageModel; textModel=d.textModel; format=d.format; compression=d.compression
                 maxRequests=d.maxRequests; trafficBudget=d.trafficBudget; lastMoviePath=d.moviePath
+                preset=BloomProductionQuality(rawValue:d.qualityPreset ?? "") ?? .storybook
+                canvas=d.canvas ?? "9:16"; fillCanvas=d.fillCanvas ?? true; softTransitions=d.softTransitions ?? false
                 generated=[:]
                 for shot in plan {
                     if let scene=try? BloomDraftStore.readScene(shot.id,draftID:draftID) { generated[shot.id]=scene }
@@ -2201,7 +2266,7 @@ struct ProductionWorkbench: View {
     func installPlan(_ data:Data) throws {
         let decoded=try JSONDecoder().decode(ProductionPlan.self,from:data)
         guard (1...60).contains(decoded.shots.count),decoded.shots.allSatisfy({$0.seconds.isFinite && (2...20).contains($0.seconds) && !$0.visual.isEmpty}) else { throw RenderError(message:"分镜数量、内容或时长无效（1–60幕，每幕2–20秒）") }
-        if let savedCast=decoded.cast { cast=savedCast }; plan=decoded.shots; generated=[:]; stage=1; maxRequests=min(60,max(1,plan.count))
+        if let savedCast=decoded.cast { cast=savedCast }; plan=decoded.shots; generated=[:]; stage=1; maxRequests=min(720,max(1,plan.reduce(0){$0+preset.requests(for:$1.action)}))
         lastMoviePath=nil
         message="已规划 \(plan.count) 幕，请确认后批量生成"
         _ = checkpoint()
@@ -2232,53 +2297,116 @@ struct ProductionWorkbench: View {
         guard !busy, checkpoint() else { return }
         guard FileManager.default.isExecutableFile(atPath:rife),FileManager.default.isExecutableFile(atPath:ffmpeg),FileManager.default.fileExists(atPath:URL(fileURLWithPath:rife).deletingLastPathComponent().appendingPathComponent(rifeModel).path) else { message="请先配置可用的 RIFE、模型与 FFmpeg"; return }
         let snapshot=plan,k=key,m=imageModel,c=castDescription,sty=style,fmt=format,q=compression,ref=reference,rb=rife,rm=rifeModel,ff=ffmpeg,selectedHand=hand
+        let selectedPreset=preset, selectedCanvas=canvas, reviewModel=textModel
         let fixedRefs=cast.map { $0.image }
         let allRefs=fixedRefs + (ref.map { [$0] } ?? [])
         let combinedRef=allRefs.reduce(into:Data()) { data,image in data.append(Data(SHA256.hash(data:image))) }
         calls=0; bytes=0; startedAt=Date(); busy=true; message="正在准备动画制作…"
         task=Task {
-            defer { busy=false; activeShot=nil }
+            defer { busy=false; activeShot=nil; remakeID=nil }
             do {
                 for shot in snapshot {
                     try Task.checkCancellation()
-                    if generated[shot.id] != nil { continue }
+                    if let remakeID, remakeID != shot.id { continue }
+                    if generated[shot.id] != nil && remakeID == nil { continue }
                     activeShot=shot.id
-                    let beats=MotionBeatPlanner.beats(action:shot.action,count:6,partner:"",loop:false)
-                    let prompt="Create one 3-column 2-row contact sheet of six full sequential images, equal dimensions, no gutters. Characters: \(c). The numbered reference images show fixed character identities, not the desired scene composition. Keep their species, face, colors, clothing and proportions. Draw only the characters called for in this scene; do not copy the reference background or add the remaining cast. Style: \(sty). Scene: \(shot.visual). Action: \(shot.action). \(MotionContinuity.rules(action:shot.action,hand:selectedHand,amplitude:"small")). Timing: \(beats.joined(separator:"; ")). Fixed camera, lighting, background, consistent props. Each cell a complete scene."
-                    let cacheKey=ProductionCache.key("v1|\(m)|\(fmt)|\(q)|\(rm)|\(shot.seconds)|"+prompt,reference:combinedRef)
+                    let layout=selectedPreset.grid(for:shot.action)
+                    let frameCount=selectedPreset == .premium ? 9 : layout.columns*layout.rows
+                    let beats=MotionBeatPlanner.beats(action:shot.action,count:frameCount,partner:"",loop:false)
+                    let prompt="Create one \(layout.columns)-column \(layout.rows)-row contact sheet of full sequential images, equal dimensions, no gutters. Compose each image for a \(selectedCanvas) final canvas; keep all characters and important props in the central safe area. Characters: \(c). The numbered reference images show fixed character identities, not the desired scene composition. Keep their species, face, colors, clothing and proportions. Draw only the characters called for in this scene; do not copy the reference background or add the remaining cast. Style: \(sty). Scene: \(shot.visual). Action: \(shot.action). \(MotionContinuity.rules(action:shot.action,hand:selectedHand,amplitude:"small")). Timing: \(beats.joined(separator:"; ")). Fixed camera, lighting, background, consistent props. Each cell a complete scene."
+                    let cacheKey=ProductionCache.key("v25|\(selectedPreset.rawValue)|\(selectedCanvas)|\(m)|\(fmt)|\(q)|\(rm)|\(shot.seconds)|"+prompt,reference:combinedRef)
                     var clip:CachedStoryClip
-                    if let cached=ProductionCache.read(cacheKey) { clip=cached; message="复用素材：\(shot.title)" }
+                    let workKey = remakeID == nil ? cacheKey : cacheKey+"-"+shot.id.uuidString+"-"+UUID().uuidString
+                    if remakeID == nil,let cached=ProductionCache.read(cacheKey) { clip=cached; message="复用素材：\(shot.title)" }
                     else {
-                        let image:Data
-                        if let saved=try? BloomDraftStore.readSource(cacheKey,draftID:draftID) { image=saved; message="复用已保存的关键帧：\(shot.title)" }
-                        else {
-                            guard calls<limit,Double(bytes)<budget else { message="已达到本轮预算，保留已完成分镜，可继续下一轮"; return }
-                            calls+=1; message="正在出图：\(shot.title)"
-                            let (data,u,d)=try await CloudKeyframeAPI.generate(key:k,model:m,prompt:prompt,layout:.six,highResolution:false,reference:allRefs.first,outputFormat:fmt,compression:q,additionalReferences:Array(allRefs.dropFirst()))
-                            image=data; bytes+=u+d
-                            try BloomDraftStore.writeSource(image,key:cacheKey,draftID:draftID)
+                        var frames:[Data]=[]
+                        if selectedPreset == .premium {
+                            for (index,beat) in beats.enumerated() {
+                                try Task.checkCancellation()
+                                let frameKey=workKey+"-frame-"+String(index)
+                                let image:Data
+                                if let saved=try? BloomDraftStore.readSource(frameKey,draftID:draftID) { image=saved }
+                                else {
+                                    guard calls<limit,Double(bytes)<budget else { message="达到本轮预算，已保存关键帧，下次可继续"; return }
+                                    calls+=1; message="\(shot.title) · 高清关键帧 \(index+1)/\(frameCount)"
+                                    var refs=allRefs
+                                    if let last=frames.last,let jpeg=BloomQualityImage.jpeg(last) { refs.insert(jpeg,at:0) }
+                                    let instruction="Create ONE full square illustration, not a grid. Characters: \(c). Style: \(sty). Scene: \(shot.visual). \(MotionContinuity.rules(action:shot.action,hand:selectedHand,amplitude:"small")). Pose \(index+1)/\(frameCount): \(beat). Preserve camera, background, identity and props. If previous pose is provided as the first image, modify only the intended pose. Keep important subjects in central safe area for \(selectedCanvas)."
+                                    let (data,u,d)=try await CloudKeyframeAPI.generate(key:k,model:m,prompt:instruction,layout:layout,highResolution:false,reference:refs.first,outputFormat:fmt,compression:q,singleFrame:true,additionalReferences:Array(refs.dropFirst()))
+                                    image=data; bytes+=u+d
+                                    try BloomDraftStore.writeSource(image,key:frameKey,draftID:draftID)
+                                }
+                                guard let src=CGImageSourceCreateWithData(image as CFData,nil),let cg=CGImageSourceCreateImageAtIndex(src,0,nil) else { throw RenderError(message:"关键帧解码失败") }
+                                let png=RIFEStudioEngine.png(cg)
+                                guard !png.isEmpty else { throw RenderError(message:"关键帧编码失败") }
+                                frames.append(png)
+                            }
+                        } else {
+                            let image:Data
+                            if let saved=try? BloomDraftStore.readSource(workKey,draftID:draftID) { image=saved; message="复用已保存的关键帧：\(shot.title)" }
+                            else {
+                                guard calls<limit,Double(bytes)<budget else { message="已达到本轮预算，保留已完成分镜，可继续下一轮"; return }
+                                calls+=1; message="正在出图：\(shot.title)"
+                                let (data,u,d)=try await CloudKeyframeAPI.generate(key:k,model:m,prompt:prompt,layout:layout,highResolution:false,reference:allRefs.first,outputFormat:fmt,compression:q,additionalReferences:Array(allRefs.dropFirst()))
+                                image=data; bytes+=u+d
+                                try BloomDraftStore.writeSource(image,key:workKey,draftID:draftID)
+                            }
+                            frames=try RIFEStudioEngine.split(image,grid:layout)
                         }
                         try Task.checkCancellation()
-                        let frames=try RIFEStudioEngine.split(image,grid:.six)
+                        if selectedPreset != .quick {
+                            message="\(shot.title) · 检查动作连续性"
+                            let local=FrameQualityCheck.inspect(frames,loop:false)
+                            var notes=local
+                            do {
+                                let data=try await StoryTextAPI.request(key:k,model:reviewModel,prompt:"Review these ordered frames for hand switching, mirroring, identity changes, background drift and abrupt motion. Return JSON with warnings array of short Chinese strings. Report only observable issues.",images:frames)
+                                let review=try JSONDecoder().decode(SemanticWarnings.self,from:data)
+                                notes += review.warnings
+                            } catch {
+                                if Task.isCancelled { throw CancellationError() }
+                                notes.append("AI 审查未完成：\(error.localizedDescription)")
+                            }
+                            try BloomDraftStore.writeQualityNotes(notes,shotID:shot.id,draftID:draftID)
+                        }
                         let result=try await RIFEStudioEngine.run(frames:frames,rife:rb,model:rm,ffmpeg:ff,duration:shot.seconds,fps:30,loop:false,name:shot.title,quality:.hd,enhance:false) { stage in
                             await MainActor.run { message=shot.title+" · "+stage }
                         }
                         clip=CachedStoryClip(video:result.video,poster:result.poster,duration:result.duration)
-                        try? ProductionCache.write(clip,key:cacheKey)
+                        if remakeID == nil { try? ProductionCache.write(clip,key:cacheKey) }
                     }
                     var scene=Scene(image:clip.poster,name:shot.title,english:shot.english,chinese:shot.chinese,duration:clip.duration,motion:.still)
                     scene.videoData=clip.video; scene.videoDuration=clip.duration
                     scene.id=shot.id
+                    if remakeID != nil { try BloomDraftStore.replaceScene(scene,shotID:shot.id,draftID:draftID) }
                     generated[shot.id]=scene
+                    lastMoviePath=nil
                     guard checkpoint() else { message="分镜已生成，但项目写入失败；请释放空间后重试保存。"; return }
                 }
-                message="全部分镜完成，可预览或导入主编辑器。"
+                message=remakeID == nil ? "全部分镜完成，可预览或导入主编辑器。" : "单幕重新制作完成，其他分镜保持不变。"
             } catch { message=Task.isCancelled ? "已取消，保留已完成分镜" : "制作失败，已完成分镜仍保留：\(error.localizedDescription)" }
         }
     }
+    func confirmRemake(_ id:UUID) {
+        guard !busy,let shot=plan.first(where:{$0.id==id}) else { return }
+        let alert=NSAlert(); alert.messageText="重新制作「\(shot.title)」？"
+        alert.informativeText="预计最多 \(preset.requests(for:shot.action)) 次图片请求；成功后替换该幕，失败保留原动画。"
+        alert.addButton(withTitle:"重新制作"); alert.addButton(withTitle:"取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        remakeID=id; produce()
+    }
+    func previewShot(_ scene:Scene) {
+        guard !busy,let data=scene.videoData else { return }
+        cleanMovie()
+        do {
+            let url=FileManager.default.temporaryDirectory.appendingPathComponent("StoryBloom-Shot-"+UUID().uuidString+".mp4")
+            try data.write(to:url,options:.atomic)
+            tempPreviewURL=url; movieURL=url; player=AVPlayer(url:url); showMovie=true; player?.play()
+        } catch { message=error.localizedDescription }
+    }
     func cleanMovie() {
         player?.pause(); player=nil
-        movieURL=nil
+        if let tempPreviewURL { try? FileManager.default.removeItem(at:tempPreviewURL) }
+        tempPreviewURL=nil; movieURL=nil
     }
     func saveMovieCopy(_ source:URL) {
         let panel=NSSavePanel(); panel.allowedContentTypes=[.mpeg4Movie]; panel.nameFieldStringValue=source.lastPathComponent
@@ -2303,11 +2431,11 @@ struct ProductionWorkbench: View {
         panel.directoryURL=FileManager.default.urls(for:.moviesDirectory,in:.userDomainMask).first
         guard panel.runModal() == .OK,let url=panel.url else { message="已取消保存，分镜仍保留"; return }
         cleanMovie()
-        let scenes=ordered
+        let scenes=ordered, outputCanvas=canvas, shouldFill=fillCanvas, transitions=softTransitions
         startedAt=Date(); busy=true; previewProgress=0; message="正在合成并保存视频…"
         task=Task.detached {
             do {
-                try await Renderer.run(scenes,voice:"Samantha",speech:true,output:url) { value in
+                try await Renderer.run(scenes,voice:"Samantha",speech:true,output:url,canvas:outputCanvas,fill:shouldFill,storySubtitles:true,softTransitions:transitions) { value in
                     DispatchQueue.main.async { previewProgress=value }
                 }
                 try Task.checkCancellation()
@@ -2689,6 +2817,10 @@ struct BloomDraft: Codable {
     var completedIDs:[UUID]
     var moviePath:String?
     var updated:Date
+    var qualityPreset:String? = nil
+    var canvas:String? = nil
+    var fillCanvas:Bool? = nil
+    var softTransitions:Bool? = nil
 }
 struct BloomDraftSummary:Identifiable {
     let id:UUID
@@ -2718,6 +2850,18 @@ enum BloomDraftStore {
         let url=sceneURL(shotID,draftID:draftID)
         if FileManager.default.fileExists(atPath:url.path) { return }
         try JSONEncoder().encode(scene).write(to:url,options:.atomic)
+    }
+    static func replaceScene(_ scene:Scene,shotID:UUID,draftID:UUID)throws {
+        try prepare(draftID)
+        try JSONEncoder().encode(scene).write(to:sceneURL(shotID,draftID:draftID),options:.atomic)
+    }
+    static func writeQualityNotes(_ notes:[String],shotID:UUID,draftID:UUID)throws {
+        try prepare(draftID)
+        try JSONEncoder().encode(notes).write(to:folder(draftID).appendingPathComponent("quality-"+shotID.uuidString+".json"),options:.atomic)
+    }
+    static func readQualityNotes(_ shotID:UUID,draftID:UUID)->[String] {
+        guard let data=try? Data(contentsOf:folder(draftID).appendingPathComponent("quality-"+shotID.uuidString+".json")) else { return [] }
+        return (try? JSONDecoder().decode([String].self,from:data)) ?? []
     }
     static func readScene(_ shot:UUID,draftID:UUID)throws->Scene {
         try JSONDecoder().decode(Scene.self,from:Data(contentsOf:sceneURL(shot,draftID:draftID)))
@@ -2802,5 +2946,34 @@ private struct BloomRecoveryPane:View {
             }
             apply(recovered)
         } catch { message="恢复失败："+error.localizedDescription }
+    }
+}
+
+
+// MARK: - Story production quality presets
+enum BloomProductionQuality:String,CaseIterable,Identifiable {
+    case quick="快速预览", storybook="精美绘本", premium="精品动画"
+    var id:String { rawValue }
+    var detail:String {
+        switch self {
+        case .quick: return "6格关键帧 · 每幕1次出图 · 低成本试剧情"
+        case .storybook: return "6–12格自适应关键帧 · 每幕1次出图 · 动作连续性审查"
+        case .premium: return "9张独立高清关键帧 · 每幕最多9次出图 · 动作连续性审查"
+        }
+    }
+    func grid(for action:String)->RIFEGrid {
+        guard self != .quick else { return .six }
+        let a=action.lowercased()
+        if ["跑","跳","走","run","jump","walk","dance","转身"].contains(where:{a.contains($0)}) { return .twelve }
+        if ["刷牙","挥手","吃","brush","wave","eat","wash","洗"].contains(where:{a.contains($0)}) { return .nine }
+        return .six
+    }
+    func requests(for action:String)->Int { self == .premium ? 9 : 1 }
+}
+enum BloomQualityImage {
+    static func jpeg(_ data:Data)->Data? {
+        guard let src=CGImageSourceCreateWithData(data as CFData,nil),
+              let cg=CGImageSourceCreateThumbnailAtIndex(src,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:1024,kCGImageSourceCreateThumbnailWithTransform:true] as CFDictionary) else { return nil }
+        return NSBitmapImageRep(cgImage:cg).representation(using:.jpeg,properties:[.compressionFactor:0.85])
     }
 }
