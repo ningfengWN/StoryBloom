@@ -74,24 +74,169 @@ struct Studio: View {
     @State private var showAnimation = false
     @State private var showRIFE = false
     @State private var showProduction = false
+    @State private var page: BloomPage = .create
+    @State private var quickMode = true
+    @AppStorage("storybloom.recentProjects") private var recentProjects = "[]"
     @State private var synthesizer = AVSpeechSynthesizer()
     var index: Int? { scenes.firstIndex { $0.id == selection } }
     var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+            Divider()
+            VStack(spacing: 0) {
+                switch page {
+                case .works: worksPane
+                case .create: creationPane
+                case .assets: BloomAssetsPane()
+                case .settings: BloomSettingsPane()
+                case .editor: editorPane
+                }
+                Divider()
+                HStack {
+                    if exporting {
+                        ProgressView(value: progress).frame(width: 150)
+                        Button("取消") { renderTask?.cancel(); status = "正在取消…" }
+                    }
+                    Text(status).font(.caption).textSelection(.enabled)
+                    Spacer()
+                }.padding(10)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onChange(of: selection) { _ in playing = false }
+        .sheet(isPresented: $showProduction) {
+            ProductionWorkbench { generated in
+                scenes.append(contentsOf: generated)
+                selection = generated.first?.id ?? selection
+                status = "已导入 \(generated.count) 个制作完成的分镜"
+                page = .editor
+                showProduction = false
+            }
+        }
+        .sheet(isPresented: $showRIFE) {
+            RIFEWorkbench(quick: quickMode) { result in
+                var shot = Scene(image: result.poster, name: result.name, duration: result.duration, motion: .still)
+                shot.videoData = result.video; shot.videoDuration = result.duration
+                scenes.append(shot); selection = shot.id
+                status = "已加入动画：\(result.name)"
+                page = .editor
+                showRIFE = false
+            }
+        }
+        .sheet(isPresented: $showAnimation) {
+            if let i = index {
+                AnimationWorkbench(scene: scenes[i]) { animation, duration in
+                    guard let j = scenes.firstIndex(where: { $0.id == animation.sceneID }) else { return }
+                    scenes[j].animation = animation; scenes[j].duration = duration
+                    scenes[j].motion = .still; scenes[j].sway = false; scenes[j].fade = false
+                    showAnimation = false
+                }
+            }
+        }
+        .sheet(isPresented: $showPreview, onDismiss: {
+            previewPlayer?.pause(); previewPlayer = nil
+            if let url = previewURL { try? FileManager.default.removeItem(at: url) }
+            previewURL = nil
+        }) {
+            VStack {
+                if let player = previewPlayer { VideoPlayer(player: player).frame(minWidth: 360, minHeight: 540) }
+                Button("关闭预览") { showPreview = false }
+            }.padding()
+        }
+    }
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("StoryBloom", systemImage: "book.closed.fill").font(.title2.bold()).foregroundStyle(.pink)
+            Text("绘本动画工坊").font(.caption).foregroundStyle(.secondary)
+            Divider()
+            ForEach(BloomPage.allCases) { item in
+                Button { page = item } label: {
+                    Label(item.rawValue, systemImage: item.icon)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(9)
+                        .background(page == item ? Color.pink.opacity(0.18) : Color.clear)
+                        .cornerRadius(8)
+                }.buttonStyle(.plain).disabled(exporting)
+            }
+            Spacer()
+            Text("本地动画 · AI 绘本").font(.caption).foregroundStyle(.secondary)
+        }.padding(16).frame(width: 175)
+    }
+    private var creationPane: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Text("开始创作").font(.largeTitle.bold())
+            Text("选择一种创作方式，技术参数在设置中统一管理。").foregroundStyle(.secondary)
+            BloomLaunchCard(title: "制作一段动画", subtitle: "描述动作 → 自动生成关键帧 → 插帧成片", icon: "sparkles") {
+                quickMode = true; showRIFE = true
+            }
+            BloomLaunchCard(title: "制作完整绘本", subtitle: "输入故事 → 确认双语分镜 → 批量制作 → 导出", icon: "book.open") {
+                showProduction = true
+            }
+            DisclosureGroup("其他创作方式") {
+                Button("导入已有关键帧 / 宫格") { quickMode = false; showRIFE = true }
+                Button("导入静态绘本图片") { addImages(); if !scenes.isEmpty { page = .editor } }
+                Button("打开免费示例") { loadDemo(); if !scenes.isEmpty { page = .editor } }
+            }
+            Spacer()
+        }.padding(32).frame(maxWidth: .infinity, alignment: .leading)
+    }
+    private var worksPane: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            HStack {
+                Text("我的作品").font(.largeTitle.bold()); Spacer()
+                Button("打开项目", action: openProject)
+                Button("开始创作") { page = .create }.buttonStyle(.borderedProminent)
+            }
+            if !scenes.isEmpty {
+                BloomLaunchCard(title: "当前作品", subtitle: "\(scenes.count) 个分镜 · 继续编辑", icon: "film") { page = .editor }
+                Button("保存当前作品", action: saveProject)
+            }
+            Text("最近保存或打开的项目").font(.headline)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(recentPaths, id: \.self) { path in
+                        Button {
+                            loadProjectURL(URL(fileURLWithPath: path))
+                        } label: {
+                            Label(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent, systemImage: "doc.richtext")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }.buttonStyle(.bordered)
+                    }
+                    if recentPaths.isEmpty { Text("暂无历史项目").foregroundStyle(.secondary) }
+                }
+            }
+            Spacer()
+        }.padding(28)
+    }
+    private var recentPaths: [String] {
+        (try? JSONDecoder().decode([String].self, from: Data(recentProjects.utf8))) ?? []
+    }
+    private func rememberProject(_ url: URL) {
+        let paths = Array(([url.path] + recentPaths.filter { $0 != url.path }).prefix(20))
+        if let data = try? JSONEncoder().encode(paths), let value = String(data: data, encoding: .utf8) { recentProjects = value }
+    }
+    private func loadProjectURL(_ url: URL) {
+        if !scenes.isEmpty {
+            let alert = NSAlert(); alert.messageText = "打开其他作品？"; alert.informativeText = "请先保存当前作品，未保存的修改将丢失。"
+            alert.addButton(withTitle: "打开"); alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        do {
+            let project = try JSONDecoder().decode(Project.self, from: Data(contentsOf: url))
+            scenes = project.scenes; voice = project.voice; speech = project.speech
+            selection = scenes.first?.id; rememberProject(url); page = .editor; status = "项目已打开"
+        } catch { status = error.localizedDescription }
+    }
+    private var editorPane: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Image(systemName: "book.closed.fill").foregroundStyle(.pink).font(.title)
-                VStack(alignment: .leading) { Text("StoryBloom 绘本动画工坊").font(.title2.bold()); Text("儿童英语 · 动态绘本 · 本地制作").font(.caption).foregroundStyle(.secondary) }
-                Spacer()
-                Button("示例绘本", action: loadDemo).disabled(exporting)
-                Button("AI 故事工厂") { showProduction = true }.disabled(exporting)
-                Button("智能插帧") { showRIFE = true }.buttonStyle(.borderedProminent).disabled(exporting)
-                Menu("高级") { Button("旧版局部动画") { showAnimation = true }.disabled(index == nil || exporting) }
+            HStack {
+                Text("视频编辑").font(.title2.bold()); Spacer()
+                Button("添加图片", action: addImages).disabled(exporting)
+                Button("添加动画") { quickMode = true; showRIFE = true }.disabled(exporting)
                 Button("完整预览", action: fullPreview).disabled(scenes.isEmpty || exporting)
-                Button("导入图片", action: addImages).disabled(exporting)
-                Button("打开项目", action: openProject).disabled(exporting)
-                Button("保存项目", action: saveProject).disabled(scenes.isEmpty || exporting)
-                Button("导出 MP4", action: export).buttonStyle(.borderedProminent).tint(.pink).disabled(scenes.isEmpty || exporting)
-            }.padding(18)
+                Button("保存作品", action: saveProject).disabled(scenes.isEmpty || exporting)
+                Button("导出 MP4", action: export).buttonStyle(.borderedProminent).disabled(scenes.isEmpty || exporting)
+                Menu("高级") { Button("旧版局部动画") { showAnimation = true }.disabled(index == nil || exporting) }
+            }.padding(12)
             Divider()
             HSplitView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -166,56 +311,13 @@ struct Studio: View {
                     }
                 }.padding(8)
             }.frame(height: 65).disabled(exporting)
-            Divider(); HStack { if exporting { ProgressView(value: progress).frame(width: 180); Button("取消") { renderTask?.cancel(); status = "正在取消…" } }; Text(status).font(.caption).textSelection(.enabled); Spacer() }.padding(12)
-        }.onChange(of: selection) { _ in playing = false }
-        .sheet(isPresented: $showProduction) {
-            ProductionWorkbench { generated in
-                scenes.append(contentsOf: generated)
-                selection = generated.first?.id ?? selection
-                status = "已导入 \(generated.count) 个制作完成的分镜"
-                showProduction = false
-            }
-        }
-        .sheet(isPresented: $showRIFE) {
-            RIFEWorkbench { result in
-                var shot = Scene(image: result.poster, name: result.name, duration: result.duration, motion: .still)
-                shot.videoData = result.video
-                shot.videoDuration = result.duration
-                scenes.append(shot); selection = shot.id
-                status = "已加入智能插帧动画：\(result.name)"
-                showRIFE = false
-            }
-        }
-        .sheet(isPresented: $showAnimation) {
-            if let i = index {
-                AnimationWorkbench(scene: scenes[i]) { animation, duration in
-                    guard let j = scenes.firstIndex(where: { $0.id == animation.sceneID }) else { return }
-                    scenes[j].animation = animation
-                    scenes[j].duration = duration
-                    scenes[j].motion = .still
-                    scenes[j].sway = false
-                    scenes[j].fade = false
-                    status = "已应用本地动作：\(animation.action.rawValue)"
-                    showAnimation = false
-                }
-            }
-        }
-        .sheet(isPresented: $showPreview, onDismiss: {
-            previewPlayer?.pause(); previewPlayer = nil
-            if let url = previewURL { try? FileManager.default.removeItem(at: url) }
-            previewURL = nil
-        }) {
-            VStack {
-                if let player = previewPlayer { VideoPlayer(player: player).frame(minWidth: 360, minHeight: 540) }
-                Button("关闭预览") { showPreview = false }
-            }.padding()
         }
     }
     func addImages() { let p = NSOpenPanel(); p.allowedContentTypes = [.image]; p.allowsMultipleSelection = true; if p.runModal() == .OK { for url in p.urls { if let d = try? Data(contentsOf: url), NSImage(data: d) != nil { scenes.append(Scene(image: d, name: url.deletingPathExtension().lastPathComponent)) } }; selection = scenes.last?.id; status = "已导入 \(scenes.count) 个分镜" } }
     func move(_ delta: Int) { guard let i = index, scenes.indices.contains(i+delta) else { return }; scenes.swapAt(i,i+delta) }
     func remove() { guard let i = index else { return }; scenes.remove(at: i); selection = scenes.first?.id }
-    func saveProject() { let p = NSSavePanel(); p.nameFieldStringValue = "绘本.storybloom"; if p.runModal() == .OK, let url = p.url { do { try JSONEncoder().encode(Project(scenes: scenes, voice: voice, speech: speech)).write(to: url, options: .atomic); status = "项目已保存" } catch { status = error.localizedDescription } } }
-    func openProject() { let p = NSOpenPanel(); if p.runModal() == .OK, let url = p.url { do { let project = try JSONDecoder().decode(Project.self, from: Data(contentsOf: url)); scenes = project.scenes; voice = project.voice; speech = project.speech; selection = scenes.first?.id; status = "项目已打开" } catch { status = error.localizedDescription } } }
+    func saveProject() { let p = NSSavePanel(); p.nameFieldStringValue = "绘本.storybloom"; if p.runModal() == .OK, let url = p.url { do { try JSONEncoder().encode(Project(scenes: scenes, voice: voice, speech: speech)).write(to: url, options: .atomic); rememberProject(url); status = "项目已保存" } catch { status = error.localizedDescription } } }
+    func openProject() { let p = NSOpenPanel(); if p.runModal() == .OK, let url = p.url { loadProjectURL(url) } }
     func loadDemo() {
         if !scenes.isEmpty {
             let alert = NSAlert(); alert.messageText = "用示例替换当前分镜？"; alert.informativeText = "请先保存需要保留的项目。"; alert.addButton(withTitle: "替换"); alert.addButton(withTitle: "取消")
@@ -914,6 +1016,7 @@ enum RIFEStudioEngine {
     }
 }
 struct RIFEWorkbench: View {
+    var quick = false
     let apply: (RIFEClipResult)->Void
     @Environment(\.dismiss) private var dismiss
     @AppStorage("rife.binary") private var rife = ""
@@ -924,7 +1027,7 @@ struct RIFEWorkbench: View {
     @State private var grid: RIFEGrid = .six
     @State private var name = "绘本动作"
     @State private var duration = 4.0
-    @State private var fps = 30
+    @AppStorage("storybloom.defaultFPS") private var fps = 30
     @State private var quality: RIFEQuality = .hd
     @State private var enhance = false
     @State private var showPrompt = false
@@ -939,15 +1042,17 @@ struct RIFEWorkbench: View {
     @State private var task: Task<Void,Never>?
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
-            Text("AI 关键帧动画 · RIFE").font(.title2.bold())
+            Text(quick ? "制作一段动画" : "关键帧高级编辑").font(.title2.bold())
             Text("本地神经网络插帧，不需要圈选人物或调整动作区域。").foregroundStyle(.secondary)
             HStack(alignment:.top,spacing:18) {
                 VStack(alignment:.leading,spacing:10) {
                     HStack {
                         Button("AI 生成关键帧") { showCloudImages = true }
-                        Button("提示词") { showPrompt = true }
-                        Button("导入宫格图",action:importGrid)
-                        Button("导入独立关键帧",action:importFrames)
+                        Menu("导入 / 高级") {
+                            Button("提示词") { showPrompt = true }
+                            Button("导入宫格图",action:importGrid)
+                            Button("导入独立关键帧",action:importFrames)
+                        }
                     }.disabled(busy)
                     if let player {
                         VideoPlayer(player:player).frame(width:420,height:340)
@@ -973,10 +1078,12 @@ struct RIFEWorkbench: View {
                 VStack(alignment:.leading,spacing:12) {
                     Group {
                         TextField("动画名称",text:$name)
+                        DisclosureGroup("关键帧高级设置") {
                         Picker("宫格排列",selection:$grid) { ForEach(RIFEGrid.allCases) { Text($0.rawValue).tag($0) } }.onChange(of:grid) { _ in resplit() }
                         if source != nil {
                             Text("边缘裁切：\(Int(trim)) px")
                             Slider(value:$trim,in:0...15,step:1).onChange(of:trim) { _ in resplit() }
+                        }
                         }
                         Picker("时长",selection:$duration) { ForEach([2.0,4.0,6.0,8.0,12.0,20.0],id:\.self) { Text("\(Int($0))秒").tag($0) } }
                         Picker("帧率",selection:$fps) { ForEach([24,30,60],id:\.self) { Text("\($0) FPS").tag($0) } }.pickerStyle(.segmented)
@@ -984,12 +1091,12 @@ struct RIFEWorkbench: View {
                         Picker("输出清晰度",selection:$quality) { ForEach(RIFEQuality.allCases) { Text($0.rawValue).tag($0) } }
                         Toggle("轻度锐化（可选）",isOn:$enhance)
                         Text("推荐 9 张以上高清关键帧、4 秒、30 或 60 FPS。放大不能恢复原图细节。").font(.caption).foregroundStyle(.secondary)
-                        Divider()
-                        Text("本地引擎设置（只需配置一次）").font(.headline)
+                        DisclosureGroup("本地引擎（全局设置）") {
                         HStack { TextField("RIFE 程序",text:$rife); Button("选择") { chooseRIFE() } }
                         TextField("模型文件夹名",text:$model)
                         HStack { TextField("FFmpeg 程序",text:$ffmpeg); Button("选择") { if let url = pickFile() { ffmpeg = url.path } } }
                         Button("自动查找 FFmpeg") { ffmpeg = RIFEStudioEngine.locateFFmpeg() }
+                        }
                     }.disabled(busy)
                     Text(message).font(.caption).textSelection(.enabled)
                     if busy { ProgressView(); Button("取消") { task?.cancel() } }
@@ -1026,6 +1133,7 @@ struct RIFEWorkbench: View {
                     resplit()
                 }
                 showCloudImages = false
+                if quick && frames.count >= 2 && !rife.isEmpty && !ffmpeg.isEmpty { generate() }
             }
         }
     }
@@ -1899,5 +2007,139 @@ private struct ProductionShotRow: View {
         .padding(8)
         .background(Color.secondary.opacity(0.08))
         .cornerRadius(8)
+    }
+}
+
+
+// MARK: - Product navigation and shared preferences
+enum BloomPage: String, CaseIterable, Identifiable {
+    case works = "我的作品", create = "开始创作", assets = "素材库", settings = "设置", editor = "视频编辑"
+    var id: String { rawValue }
+    var icon: String {
+        switch self {
+        case .works: return "folder"
+        case .create: return "sparkles"
+        case .assets: return "photo.on.rectangle"
+        case .settings: return "gearshape"
+        case .editor: return "film"
+        }
+    }
+}
+struct BloomLaunchCard: View {
+    let title: String
+    let subtitle: String
+    let icon: String
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 16) {
+                Image(systemName: icon).font(.system(size: 30)).foregroundStyle(.pink).frame(width: 54)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(title).font(.title3.bold())
+                    Text(subtitle).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+            }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(0.08)).cornerRadius(12)
+        }.buttonStyle(.plain)
+    }
+}
+struct BloomSettingsPane: View {
+    @AppStorage("rife.binary") private var rife = ""
+    @AppStorage("rife.model") private var rifeModel = "rife-v4.6"
+    @AppStorage("rife.ffmpeg") private var ffmpeg = ""
+    @AppStorage("storybloom.imageModel") private var imageModel = "gpt-image-2"
+    @AppStorage("storybloom.imageFormat") private var format = "webp"
+    @AppStorage("storybloom.imageCompression") private var compression = 80
+    @AppStorage("storybloom.defaultFPS") private var fps = 30
+    @State private var key = StoryKeychain.read()
+    @State private var message = ""
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Text("设置").font(.largeTitle.bold())
+                GroupBox("AI 服务") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        SecureField("OpenAI API Key", text: $key)
+                        HStack {
+                            Button("安全保存") { message = StoryKeychain.save(key) ? "已保存到钥匙串" : "保存失败" }
+                            Button("清除密钥") { StoryKeychain.remove(); key = ""; message = "已清除" }
+                        }
+                        TextField("图像模型", text: $imageModel)
+                        Text("图片生成需 Images 权限；故事规划与审查需 Responses 权限。").font(.caption)
+                    }.padding(8)
+                }
+                GroupBox("本地动画引擎") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack { TextField("RIFE 程序", text: $rife); Button("选择") { if let path = pick() { rife = path } } }
+                        TextField("模型目录名称", text: $rifeModel)
+                        HStack { TextField("FFmpeg", text: $ffmpeg); Button("选择") { if let path = pick() { ffmpeg = path } }; Button("自动查找") { ffmpeg = RIFEStudioEngine.locateFFmpeg() } }
+                        Button("检查配置") {
+                            let fm = FileManager.default
+                            let model = URL(fileURLWithPath: rife).deletingLastPathComponent().appendingPathComponent(rifeModel)
+                            message = fm.isExecutableFile(atPath: rife) && fm.isExecutableFile(atPath: ffmpeg) && fm.fileExists(atPath: model.path) ? "程序与模型路径检查通过" : "请检查 RIFE、模型及 FFmpeg 路径"
+                        }
+                    }.padding(8)
+                }
+                GroupBox("默认画质与流量") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Picker("快速动画帧率", selection: $fps) { Text("24 FPS").tag(24); Text("30 FPS").tag(30); Text("60 FPS").tag(60) }
+                        Picker("服务端格式", selection: $format) { Text("WebP").tag("webp"); Text("JPEG").tag("jpeg") }
+                        Picker("压缩质量", selection: $compression) { Text("60 省流").tag(60); Text("80 均衡").tag(80); Text("90 高清").tag(90); Text("100").tag(100) }
+                        Text("完整故事目前以 30 FPS 合成，图片压缩不会降低 AI 请求费用。").font(.caption)
+                    }.padding(8)
+                }
+                Text(message).font(.caption)
+            }.padding(28).frame(maxWidth: 760, alignment: .leading)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+    private func pick() -> String? {
+        let panel = NSOpenPanel(); panel.canChooseFiles = true; panel.canChooseDirectories = false
+        return panel.runModal() == .OK ? panel.url?.path : nil
+    }
+}
+struct BloomAssetsPane: View {
+    @State private var files: [URL] = []
+    @State private var message = ""
+    private var folder: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("StoryBloom/Characters", isDirectory: true)
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack { Text("素材库").font(.largeTitle.bold()); Spacer(); Button("导入角色参考图", action: add) }
+            Text("角色参考图片可在 AI 绘图时复用。").foregroundStyle(.secondary)
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 140))], spacing: 12) {
+                    ForEach(files, id: \.self) { url in
+                        VStack {
+                            if let image = NSImage(contentsOf: url) { Image(nsImage: image).resizable().scaledToFit().frame(height: 120) }
+                            Text(url.deletingPathExtension().lastPathComponent).lineLimit(1)
+                        }.padding(8).background(Color.secondary.opacity(0.08)).cornerRadius(8)
+                    }
+                }
+            }
+            HStack {
+                Button("打开角色文件夹") { try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true); NSWorkspace.shared.open(folder) }
+                Button("打开动画缓存") { if let url = try? ProductionCache.directory() { NSWorkspace.shared.open(url) } }
+                Button("刷新", action: reload)
+            }
+            Text(message).font(.caption)
+        }.padding(28).onAppear(perform: reload)
+    }
+    private func reload() {
+        files = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []).filter { NSImage(contentsOf: $0) != nil }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+    private func add() {
+        let p = NSOpenPanel(); p.allowedContentTypes = [.image]; p.allowsMultipleSelection = true
+        guard p.runModal() == .OK else { return }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for url in p.urls {
+                let target = folder.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent)
+                try FileManager.default.copyItem(at: url, to: target)
+            }
+            reload(); message = "已导入角色素材"
+        } catch { message = error.localizedDescription }
     }
 }
