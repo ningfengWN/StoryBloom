@@ -792,6 +792,11 @@ struct LiveMotionPreview: View {
 
 
 // MARK: - RIFE keyframe studio
+enum RIFEQuality: String, CaseIterable, Identifiable, Sendable {
+    case original = "原始画质", hd = "高清（长边1080）", full = "超清（长边1920）"
+    var id: String { rawValue }
+    var edge: Int? { self == .hd ? 1080 : self == .full ? 1920 : nil }
+}
 struct RIFEClipResult: Sendable {
     let video: Data
     let poster: Data
@@ -851,7 +856,7 @@ enum RIFEStudioEngine {
             throw RenderError(message: "\(URL(fileURLWithPath: binary).lastPathComponent) 失败：\(String(detail.suffix(4000)))")
         }
     }
-    static func run(frames: [Data], rife: String, model: String, ffmpeg: String, duration: Double, fps: Int, loop: Bool, name: String, report: @escaping @Sendable (String) async -> Void) async throws -> RIFEClipResult {
+    static func run(frames: [Data], rife: String, model: String, ffmpeg: String, duration: Double, fps: Int, loop: Bool, name: String, quality: RIFEQuality = .hd, enhance: Bool = false, report: @escaping @Sendable (String) async -> Void) async throws -> RIFEClipResult {
         let fm = FileManager.default
         guard frames.count >= 2 else { throw RenderError(message: "至少需要两张完整关键帧") }
         guard fm.isExecutableFile(atPath: rife), fm.isExecutableFile(atPath: ffmpeg) else { throw RenderError(message: "请选择可执行的 RIFE 与 FFmpeg") }
@@ -878,9 +883,19 @@ enum RIFEStudioEngine {
         let sequence = root.appendingPathComponent("sequence")
         try fm.createDirectory(at: sequence, withIntermediateDirectories:true)
         for (i,url) in actual.enumerated() { try fm.moveItem(at:url,to:sequence.appendingPathComponent(String(format:"%08d.png",i))) }
-        await report("插帧完成，正在编码 MP4…")
+        await report("插帧完成，正在高清编码 MP4…")
+        var filters: [String] = []
+        if let edge = quality.edge, let src = CGImageSourceCreateWithData(frames[0] as CFData,nil), let cg = CGImageSourceCreateImageAtIndex(src,0,nil) {
+            let scale = Double(edge)/Double(max(cg.width,cg.height))
+            let tw = max(2,Int((Double(cg.width)*scale/2).rounded())*2)
+            let th = max(2,Int((Double(cg.height)*scale/2).rounded())*2)
+            filters.append("scale=\(tw):\(th):flags=lanczos")
+        }
+        if enhance { filters.append("unsharp=5:5:0.25:5:5:0.0") }
+        filters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
+        filters.append("setsar=1")
         let movie = root.appendingPathComponent("animation.mp4")
-        try await command(ffmpeg,args:["-y","-framerate",String(fps),"-start_number","0","-i",sequence.appendingPathComponent("%08d.png").path,"-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2","-c:v","libx264","-crf","18","-pix_fmt","yuv420p","-movflags","+faststart",movie.path],cwd:cwd,log:root.appendingPathComponent("ffmpeg.log"))
+        try await command(ffmpeg,args:["-y","-framerate",String(fps),"-start_number","0","-i",sequence.appendingPathComponent("%08d.png").path,"-vf",filters.joined(separator:","),"-c:v","libx264","-preset","slow","-crf","15","-pix_fmt","yuv420p","-movflags","+faststart",movie.path],cwd:cwd,log:root.appendingPathComponent("ffmpeg.log"))
         let data = try Data(contentsOf:movie)
         guard !data.isEmpty else { throw RenderError(message:"输出视频为空") }
         return RIFEClipResult(video:data,poster:frames[0],name:name,duration:Double(count)/Double(fps))
@@ -898,6 +913,9 @@ struct RIFEWorkbench: View {
     @State private var name = "绘本动作"
     @State private var duration = 4.0
     @State private var fps = 30
+    @State private var quality: RIFEQuality = .hd
+    @State private var enhance = false
+    @State private var showPrompt = false
     @State private var trim = 3.0
     @State private var loop = false
     @State private var busy = false
@@ -913,6 +931,7 @@ struct RIFEWorkbench: View {
             HStack(alignment:.top,spacing:18) {
                 VStack(alignment:.leading,spacing:10) {
                     HStack {
+                        Button("AI 关键帧提示词") { showPrompt = true }
                         Button("导入宫格图",action:importGrid)
                         Button("导入独立关键帧",action:importFrames)
                     }.disabled(busy)
@@ -948,6 +967,9 @@ struct RIFEWorkbench: View {
                         Picker("时长",selection:$duration) { ForEach([2.0,4.0,6.0,8.0,12.0,20.0],id:\.self) { Text("\(Int($0))秒").tag($0) } }
                         Picker("帧率",selection:$fps) { ForEach([24,30,60],id:\.self) { Text("\($0) FPS").tag($0) } }.pickerStyle(.segmented)
                         Toggle("首尾循环（补回第一帧）",isOn:$loop)
+                        Picker("输出清晰度",selection:$quality) { ForEach(RIFEQuality.allCases) { Text($0.rawValue).tag($0) } }
+                        Toggle("轻度锐化（可选）",isOn:$enhance)
+                        Text("推荐 9 张以上高清关键帧、4 秒、30 或 60 FPS。放大不能恢复原图细节。").font(.caption).foregroundStyle(.secondary)
                         Divider()
                         Text("本地引擎设置（只需配置一次）").font(.headline)
                         HStack { TextField("RIFE 程序",text:$rife); Button("选择") { chooseRIFE() } }
@@ -968,12 +990,15 @@ struct RIFEWorkbench: View {
                 Spacer()
                 Button("添加到绘本分镜") { if let result { apply(result); dismiss() } }.buttonStyle(.borderedProminent).disabled(result == nil || busy)
             }
-        }.padding(20).frame(width:820,height:660)
+        }.padding(20).frame(width:900,height:740)
         .onAppear { if ffmpeg.isEmpty { ffmpeg = RIFEStudioEngine.locateFFmpeg() } }
         .onDisappear { task?.cancel(); clearResult() }
         .onChange(of:duration) { _ in clearResult() }
         .onChange(of:fps) { _ in clearResult() }
         .onChange(of:loop) { _ in clearResult() }
+        .onChange(of:quality) { _ in clearResult() }
+        .onChange(of:enhance) { _ in clearResult() }
+        .sheet(isPresented:$showPrompt) { KeyframePromptView(grid:grid) }
     }
     func pickFile() -> URL? {
         let p = NSOpenPanel(); p.canChooseFiles=true; p.canChooseDirectories=false
@@ -1014,10 +1039,10 @@ struct RIFEWorkbench: View {
     }
     func generate() {
         clearResult(); busy=true
-        let f=frames, r=rife, m=model, ff=ffmpeg, d=duration, rate=fps, repeatClip=loop, title=name
+        let f=frames, r=rife, m=model, ff=ffmpeg, d=duration, rate=fps, repeatClip=loop, title=name, q=quality, sharpen=enhance
         task=Task.detached {
             do {
-                let clip=try await RIFEStudioEngine.run(frames:f,rife:r,model:m,ffmpeg:ff,duration:d,fps:rate,loop:repeatClip,name:title) { stage in
+                let clip=try await RIFEStudioEngine.run(frames:f,rife:r,model:m,ffmpeg:ff,duration:d,fps:rate,loop:repeatClip,name:title,quality:q,enhance:sharpen) { stage in
                     await MainActor.run { message=stage }
                 }
                 try Task.checkCancellation()
@@ -1028,5 +1053,57 @@ struct RIFEWorkbench: View {
                 await MainActor.run { busy=false; message=error is CancellationError ? "已取消" : error.localizedDescription }
             }
         }
+    }
+}
+
+
+// MARK: - Consistent AI keyframe prompt generator
+struct KeyframePromptView: View {
+    let grid: RIFEGrid
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("storybloom.character") private var character = "A little girl in pink pajamas, twin braids and flower hair clips, and a little boy with short hair in blue pajamas."
+    @AppStorage("storybloom.style") private var style = "High-detail watercolor children's picture book illustration, visible paper texture, soft pastel colors."
+    @State private var action = "认真刷牙"
+    @State private var custom = ""
+    @State private var copied = false
+    var actions: [String] { ["认真刷牙","挥手","眨眼微笑","吃饭","洗手","走路","自定义"] }
+    var motion: String {
+        switch action {
+        case "认真刷牙": return "The child holds the toothbrush throughout. Move it slowly from left teeth to center to right teeth, then return. Keep the same grip; use small incremental changes."
+        case "挥手": return "The child waves gently from side to side, keeping elbow and body nearly stationary, then returns to the initial pose."
+        case "眨眼微笑": return "Eyes open, half closed, closed, half open, open, followed by a subtle smile. Keep the head still."
+        case "吃饭": return "Lift a spoon slightly toward the mouth, take a small bite, and lower the spoon gradually."
+        case "洗手": return "Hands rub together gently with gradual alternating movement, keeping the sink and water stream consistent."
+        case "走路": return "Show consecutive phases of a small walking cycle with consistent foot placement and natural alternating limbs."
+        default: return custom
+        }
+    }
+    var prompt: String {
+        """
+        Generate ONE high-resolution contact sheet of \(grid.columns) columns by \(grid.rows) rows, exactly \(grid.columns*grid.rows) complete sequential keyframes, ordered left to right, top to bottom.
+        All cells have identical dimensions. Each cell is a complete image of the same scene, NOT a crop of a large illustration. No grid lines, labels, captions, gutters or margins.
+        Characters: \(character)
+        Style: \(style)
+        Motion: \(motion)
+        Keep the camera absolutely fixed. Preserve character identity, clothing, proportions, background, light and watercolor texture across every frame. Keep props and limbs visible and consistent. Change poses gradually between neighboring frames; avoid sudden jumps and large viewpoint changes. Use the highest available resolution. For a repeated action, finish close to the initial pose. No text.
+        """
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:12) {
+            Text("AI 高清关键帧提示词").font(.title2.bold())
+            Text("固定角色描述会自动保存。将提示词复制到图像生成工具，生成完整宫格后导入。").font(.caption)
+            Text("固定角色").font(.headline)
+            TextEditor(text:$character).frame(height:65).border(Color.secondary.opacity(0.25))
+            Text("画风").font(.headline)
+            TextField("绘本风格",text:$style)
+            Picker("动作",selection:$action) { ForEach(actions,id:\.self) { Text($0).tag($0) } }
+            if action == "自定义" { TextEditor(text:$custom).frame(height:65).border(Color.secondary.opacity(0.25)) }
+            Text("当前布局：\(grid.rawValue)").font(.caption)
+            ScrollView { Text(prompt).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading).padding(10) }.frame(height:200).background(Color.secondary.opacity(0.08))
+            HStack {
+                Button("关闭") { dismiss() }; Spacer()
+                Button(copied ? "已复制" : "复制完整提示词") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(prompt,forType:.string); copied=true }.buttonStyle(.borderedProminent)
+            }
+        }.padding(20).frame(width:680,height:590)
     }
 }
