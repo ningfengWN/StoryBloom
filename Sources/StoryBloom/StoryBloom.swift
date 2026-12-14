@@ -27,6 +27,7 @@ struct Scene: Identifiable, Codable, Sendable {
     var animation: LocalAnimation? = nil
     var videoData: Data? = nil
     var videoDuration: Double? = nil
+    var engineName: String? = nil
 }
 enum Motion: String, Codable, CaseIterable, Identifiable, Sendable {
     case still = "静止", zoomIn = "缓慢推进", zoomOut = "缓慢拉远", pan = "横向移动"
@@ -1871,7 +1872,10 @@ struct ProductionShot: Codable,Identifiable,Sendable {
     var english:String
     var chinese:String
     var seconds:Double
-    enum CodingKeys:String,CodingKey { case id,title,visual,action,english,chinese,seconds }
+    var engine:String? = nil
+    var actorID:String? = nil
+    var backgroundName:String? = nil
+    enum CodingKeys:String,CodingKey { case id,title,visual,action,english,chinese,seconds,engine,actorID,backgroundName }
     init(from decoder:Decoder) throws {
         let c=try decoder.container(keyedBy:CodingKeys.self)
         id=try c.decodeIfPresent(UUID.self,forKey:.id) ?? UUID()
@@ -1881,6 +1885,9 @@ struct ProductionShot: Codable,Identifiable,Sendable {
         english=try c.decode(String.self,forKey:.english)
         chinese=try c.decode(String.self,forKey:.chinese)
         seconds=try c.decode(Double.self,forKey:.seconds)
+        engine=try c.decodeIfPresent(String.self,forKey:.engine)
+        actorID=try c.decodeIfPresent(String.self,forKey:.actorID)
+        backgroundName=try c.decodeIfPresent(String.self,forKey:.backgroundName)
     }
 }
 struct ProductionPlan: Codable,Sendable { var shots:[ProductionShot]; var cast:[BloomCastMember]? = nil }
@@ -1920,6 +1927,7 @@ struct ProductionWorkbench: View {
     @State private var softTransitions=false
     @State private var framingMode="背景延展"
     @State private var stabilizeFrames=true
+    @State private var hybridEnabled=true
     @State private var singlePreview=false
     @State private var tempPreviewURL:URL?
     @State private var remakeID:UUID?
@@ -2100,7 +2108,7 @@ struct ProductionWorkbench: View {
             }
             Text("可以直接修改台词、画面和动作。确认后开始制作，不需要调整技术参数。").font(.caption).foregroundStyle(.secondary)
             ForEach(plan.indices,id:\.self) { i in
-                ProductionEditableRow(number:i+1,shot:$plan[i],locked:generated[plan[i].id] != nil || busy)
+                ProductionEditableRow(number:i+1,shot:$plan[i],locked:generated[plan[i].id] != nil || busy,cast:cast)
             }
             Button("保存分镜计划",action:savePlan).disabled(busy)
         }
@@ -2113,6 +2121,7 @@ struct ProductionWorkbench: View {
             if !engineReady {
                 Label("本地引擎未配置完成。请展开下面的设置检查。",systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
             }
+            hybridPane
             qualityPane
             GroupBox("本轮制作预算") {
                 VStack(alignment:.leading,spacing:8) {
@@ -2156,6 +2165,25 @@ struct ProductionWorkbench: View {
             Text("本轮图片请求 \(calls)/\(maxRequests) · 已统计正文 \(Double(bytes)/1_000_000,specifier:"%.2f") MB").font(.caption)
         }
     }
+    private var hybridPane:some View {
+        GroupBox("动画引擎") {
+            VStack(alignment:.leading,spacing:8) {
+                Toggle("自动混合制作（优先复用本地角色）",isOn:$hybridEnabled)
+                Text("已绑定角色、已选背景及单人标准动作可走本地骨骼引擎；复杂分镜保留 AI＋RIFE。不会调用收费视频 API。").font(.caption).foregroundStyle(.secondary)
+                Text("预计本地制作 \(plan.filter{localRecipe($0) != nil}.count)/\(plan.count) 幕").font(.caption)
+            }.padding(8).disabled(busy)
+        }
+    }
+    private func localRecipe(_ shot:ProductionShot)->BloomRigRecipe? {
+        guard hybridEnabled || shot.engine == "本地骨骼" else { return nil }
+        guard shot.engine != "AI＋RIFE",let action=BloomRigAction.detect(shot.action) else { return nil }
+        // Never silently substitute a one-actor scene for a multi-actor scene.
+        guard let actor=shot.actorID,cast.contains(where:{$0.id==actor}),
+              let background=shot.backgroundName,let rig=try? BloomRigStore.read(actor),
+              let backdrop=try? BloomRigStore.readBackground(background) else { return nil }
+        guard rig.supports(action) else { return nil }
+        return BloomRigRecipe(rig:rig,background:backdrop,action:action)
+    }
     private var qualityPane:some View {
         GroupBox("制作质量") {
             VStack(alignment:.leading,spacing:10) {
@@ -2191,7 +2219,7 @@ struct ProductionWorkbench: View {
     }
     private var estimatedRequests:Int {
         let pending=plan.filter{generated[$0.id] == nil}
-        return pending.reduce(0) { $0+preset.requests(for:$1.action) }
+        return pending.reduce(0) { $0+(localRecipe($1) == nil ? preset.requests(for:$1.action) : 0) }
     }
     private var statusPane: some View {
         HStack(alignment:.top,spacing:10) {
@@ -2220,7 +2248,7 @@ struct ProductionWorkbench: View {
             } else if stage==1 {
                 Button("确认分镜，下一步") { stage=2 }.buttonStyle(.borderedProminent).disabled(busy || plan.isEmpty)
             } else {
-                Button("开始制作 / 继续") { showProduceConfirmation=true }.buttonStyle(.borderedProminent).disabled(busy || plan.isEmpty || ordered.count==plan.count || key.isEmpty || !engineReady)
+                Button("开始制作 / 继续") { showProduceConfirmation=true }.buttonStyle(.borderedProminent).disabled(busy || plan.isEmpty || ordered.count==plan.count )
                 Button("生成并保存成片",action:preview).disabled(busy || ordered.isEmpty)
                 Button("导入已完成分镜") { if checkpoint() { apply(ordered); dismiss() } }.disabled(busy || ordered.isEmpty)
             }
@@ -2228,7 +2256,7 @@ struct ProductionWorkbench: View {
     }
 
     private var draftSnapshot:BloomDraft {
-        BloomDraft(id:draftID,title:title,story:story,desired:desired,stage:stage,plan:plan,cast:cast,reference:reference,referenceName:referenceName,character:character,style:style,hand:hand,imageModel:imageModel,textModel:textModel,format:format,compression:compression,maxRequests:maxRequests,trafficBudget:trafficBudget,completedIDs:Array(generated.keys).sorted{$0.uuidString<$1.uuidString},moviePath:lastMoviePath,updated:Date(timeIntervalSince1970:0),qualityPreset:preset.rawValue,canvas:canvas,fillCanvas:fillCanvas,softTransitions:softTransitions,framingMode:framingMode,stabilizeFrames:stabilizeFrames)
+        BloomDraft(id:draftID,title:title,story:story,desired:desired,stage:stage,plan:plan,cast:cast,reference:reference,referenceName:referenceName,character:character,style:style,hand:hand,imageModel:imageModel,textModel:textModel,format:format,compression:compression,maxRequests:maxRequests,trafficBudget:trafficBudget,completedIDs:Array(generated.keys).sorted{$0.uuidString<$1.uuidString},moviePath:lastMoviePath,updated:Date(timeIntervalSince1970:0),qualityPreset:preset.rawValue,canvas:canvas,fillCanvas:fillCanvas,softTransitions:softTransitions,framingMode:framingMode,stabilizeFrames:stabilizeFrames,hybridEnabled:hybridEnabled)
     }
     private var draftFingerprint:String {
         let encoder=JSONEncoder(); encoder.outputFormatting=[.sortedKeys]
@@ -2264,7 +2292,7 @@ struct ProductionWorkbench: View {
                 maxRequests=d.maxRequests; trafficBudget=d.trafficBudget; lastMoviePath=d.moviePath
                 preset=BloomProductionQuality(rawValue:d.qualityPreset ?? "") ?? .storybook
                 canvas=d.canvas ?? "9:16"; fillCanvas=d.fillCanvas ?? true; softTransitions=d.softTransitions ?? false
-                framingMode=d.framingMode ?? (fillCanvas ? "背景延展" : "完整保留"); stabilizeFrames=d.stabilizeFrames ?? true
+                framingMode=d.framingMode ?? (fillCanvas ? "背景延展" : "完整保留"); stabilizeFrames=d.stabilizeFrames ?? true; hybridEnabled=d.hybridEnabled ?? true
                 generated=[:]
                 for shot in plan {
                     if let scene=try? BloomDraftStore.readScene(shot.id,draftID:draftID) { generated[shot.id]=scene }
@@ -2312,7 +2340,10 @@ struct ProductionWorkbench: View {
     func produce() {
         let limit=maxRequests, budget=trafficBudget*1_000_000
         guard !busy, checkpoint() else { return }
-        guard FileManager.default.isExecutableFile(atPath:rife),FileManager.default.isExecutableFile(atPath:ffmpeg),FileManager.default.fileExists(atPath:URL(fileURLWithPath:rife).deletingLastPathComponent().appendingPathComponent(rifeModel).path) else { message="请先配置可用的 RIFE、模型与 FFmpeg"; return }
+        let pending=plan.filter { shot in remakeID == nil ? generated[shot.id] == nil : shot.id == remakeID }
+        let needsCloud=pending.contains{localRecipe($0) == nil}
+        if needsCloud && (!engineReady || key.isEmpty) { message="AI＋RIFE 分镜需要 API Key、本地引擎；本地骨骼分镜需完整角色与背景"; remakeID=nil; return }
+        guard FileManager.default.isExecutableFile(atPath:ffmpeg) else { message="请配置 FFmpeg"; remakeID=nil; return }
         let snapshot=plan,k=key,m=imageModel,c=castDescription,sty=style,fmt=format,q=compression,ref=reference,rb=rife,rm=rifeModel,ff=ffmpeg,selectedHand=hand
         let selectedPreset=preset, selectedCanvas=canvas, reviewModel=textModel, shouldStabilize=stabilizeFrames
         let fixedRefs=cast.map { $0.image }
@@ -2327,6 +2358,18 @@ struct ProductionWorkbench: View {
                     if let remakeID, remakeID != shot.id { continue }
                     if generated[shot.id] != nil && remakeID == nil { continue }
                     activeShot=shot.id
+                    if let recipe=localRecipe(shot) {
+                        message="\(shot.title) · 本地骨骼动画（无 API 请求）"
+                        let result=try await BloomRigRenderer.render(recipe:recipe,canvas:selectedCanvas,seconds:shot.seconds,ffmpeg:ff,report:{ value in await MainActor.run { message=shot.title+" · "+value } })
+                        try Task.checkCancellation()
+                        var scene=Scene(image:result.poster,name:shot.title,english:shot.english,chinese:shot.chinese,duration:result.duration,motion:.still)
+                        scene.videoData=result.video; scene.videoDuration=result.duration; scene.id=shot.id; scene.engineName="本地骨骼"
+                        if remakeID != nil { try BloomDraftStore.replaceScene(scene,shotID:shot.id,draftID:draftID) }
+                        generated[shot.id]=scene; lastMoviePath=nil
+                        guard checkpoint() else { message="本地动画已生成，但保存失败"; return }
+                        continue
+                    }
+                    if shot.engine == "本地骨骼" { throw RenderError(message:"\(shot.title)：缺少匹配的角色骨骼、背景或动作，请返回确认分镜；不会自动付费降级。") }
                     let layout=selectedCanvas == "9:16" && selectedPreset != .premium ? (selectedPreset == .quick ? RIFEGrid.six : .nine) : selectedPreset.grid(for:shot.action)
                     let frameCount=selectedPreset == .premium ? 9 : layout.columns*layout.rows
                     let beats=MotionBeatPlanner.beats(action:shot.action,count:frameCount,partner:"",loop:false)
@@ -2397,7 +2440,7 @@ struct ProductionWorkbench: View {
                     }
                     var scene=Scene(image:clip.poster,name:shot.title,english:shot.english,chinese:shot.chinese,duration:clip.duration,motion:.still)
                     scene.videoData=clip.video; scene.videoDuration=clip.duration
-                    scene.id=shot.id
+                    scene.id=shot.id; scene.engineName="AI＋RIFE"
                     if remakeID != nil { try BloomDraftStore.replaceScene(scene,shotID:shot.id,draftID:draftID) }
                     generated[shot.id]=scene
                     lastMoviePath=nil
@@ -2656,6 +2699,7 @@ struct BloomAssetsPane: View {
     @State private var members:[BloomCastMember]=[]
     @State private var message=""
     @State private var filter="全部"
+    @State private var showBackgrounds=false
     private var visible:[BloomCastMember] { members.filter { filter=="全部" || $0.category==filter } }
     var body:some View {
         VStack(alignment:.leading,spacing:16) {
@@ -2674,10 +2718,12 @@ struct BloomAssetsPane: View {
             HStack {
                 Button("打开角色文件夹") { try? FileManager.default.createDirectory(at:BloomCastStore.folder,withIntermediateDirectories:true); NSWorkspace.shared.open(BloomCastStore.folder) }
                 Button("打开动画缓存") { if let url=try? ProductionCache.directory() { NSWorkspace.shared.open(url) } }
+                Button("背景素材") { showBackgrounds=true }
                 Button("刷新",action:reload)
             }
             Text(message).font(.caption)
         }.padding(28).onAppear(perform:reload)
+        .sheet(isPresented:$showBackgrounds) { BloomBackgroundPane() }
     }
     private func reload() { members=BloomCastStore.read() }
     private func add() {
@@ -2693,6 +2739,7 @@ struct BloomAssetsPane: View {
 private struct BloomCastEditor: View {
     @State var member:BloomCastMember
     let save:(BloomCastMember)->Void
+    @State private var showRig=false
     var body:some View {
         VStack(alignment:.leading,spacing:8) {
             if let image=NSImage(data:member.image) { Image(nsImage:image).resizable().scaledToFit().frame(height:140).frame(maxWidth:.infinity) }
@@ -2700,7 +2747,9 @@ private struct BloomCastEditor: View {
             Picker("类别",selection:$member.category) { ForEach(["人物","动物","其他"],id:\.self) { Text($0).tag($0) } }
             TextField("外形、性格或固定服装",text:$member.notes)
             Button("保存档案") { save(member) }.disabled(member.name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+            Button("本地骨骼与动作") { showRig=true }
         }.padding(12).background(Color.secondary.opacity(0.07)).cornerRadius(12)
+        .sheet(isPresented:$showRig) { BloomRigEditor(member:member) }
     }
 }
 private struct BloomCastPicker: View {
@@ -2750,6 +2799,7 @@ private struct ProductionEditableRow: View {
     let number:Int
     @Binding var shot:ProductionShot
     let locked:Bool
+    var cast:[BloomCastMember] = []
     @State private var expanded=false
     var body:some View {
         VStack(alignment:.leading,spacing:10) {
@@ -2768,6 +2818,7 @@ private struct ProductionEditableRow: View {
                     Text("动作").font(.caption)
                     TextEditor(text:$shot.action).frame(height:60)
                     Slider(value:$shot.seconds,in:2...20,step:0.5)
+                    BloomShotEngineFields(shot:$shot,cast:cast)
                 }
             }
             if locked { Text("已完成的分镜暂不修改，请重新规划后再制作。").font(.caption).foregroundStyle(.secondary) }
@@ -2861,6 +2912,7 @@ struct BloomDraft: Codable {
     var softTransitions:Bool? = nil
     var framingMode:String? = nil
     var stabilizeFrames:Bool? = nil
+    var hybridEnabled:Bool? = nil
 }
 struct BloomDraftSummary:Identifiable {
     let id:UUID
@@ -3115,5 +3167,326 @@ enum BloomFrameTools {
         let result=try Data(contentsOf:output)
         guard !result.isEmpty else { throw RenderError(message:"稳像视频为空") }
         return result
+    }
+}
+
+
+// MARK: - v3 local reusable layered characters
+enum BloomRigAction:String,CaseIterable,Identifiable,Codable,Sendable {
+    case idle="呼吸", wave="挥手", nod="点头", brush="刷牙", walk="走路", jump="跳跃"
+    var id:String { rawValue }
+    static func detect(_ text:String)->Self? {
+        let t=text.lowercased().trimmingCharacters(in:.whitespacesAndNewlines)
+        // Exact template names or explicit selection only; never guess complex story actions.
+        return allCases.first { $0.rawValue==t } ?? ["idle":.idle,"wave":.wave,"nod":.nod,"brush":.brush,"walk":.walk,"jump":.jump][t]
+    }
+}
+struct BloomRigLayer:Codable,Sendable {
+    var image:Data
+    var x:Double
+    var y:Double
+    var width:Double
+    var height:Double
+    var pivotX:Double
+    var pivotY:Double
+}
+struct BloomRigAsset:Codable,Sendable {
+    var actorID:String
+    var body:BloomRigLayer
+    var head:BloomRigLayer?
+    var leftArm:BloomRigLayer?
+    var rightArm:BloomRigLayer?
+    var leftLeg:BloomRigLayer?
+    var rightLeg:BloomRigLayer?
+    var revision:UUID=UUID()
+    func supports(_ action:BloomRigAction)->Bool {
+        switch action {
+        case .idle,.jump:return true
+        case .wave,.brush:return rightArm != nil
+        case .nod:return head != nil
+        case .walk:return leftLeg != nil && rightLeg != nil
+        }
+    }
+}
+struct BloomRigRecipe:Sendable {
+    let rig:BloomRigAsset
+    let background:Data
+    let action:BloomRigAction
+}
+enum BloomRigStore {
+    static var root:URL { BloomCastStore.folder.deletingLastPathComponent().appendingPathComponent("RigAssets",isDirectory:true) }
+    static var backgrounds:URL { root.appendingPathComponent("Backgrounds",isDirectory:true) }
+    static func file(_ actor:String)->URL {
+        let hash=SHA256.hash(data:Data(actor.utf8)).map { String(format:"%02x",$0) }.joined()
+        return root.appendingPathComponent(hash+".json")
+    }
+    static func read(_ actor:String)throws->BloomRigAsset { try JSONDecoder().decode(BloomRigAsset.self,from:Data(contentsOf:file(actor))) }
+    static func write(_ rig:BloomRigAsset)throws {
+        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+        try JSONEncoder().encode(rig).write(to:file(rig.actorID),options:.atomic)
+    }
+    static func names()->[String] {
+        ((try? FileManager.default.contentsOfDirectory(at:backgrounds,includingPropertiesForKeys:nil)) ?? []).filter{["png","jpg","jpeg"].contains($0.pathExtension.lowercased())}.map{$0.lastPathComponent}.sorted()
+    }
+    static func readBackground(_ name:String)throws->Data {
+        guard name==URL(fileURLWithPath:name).lastPathComponent,names().contains(name) else { throw RenderError(message:"背景素材不存在") }
+        return try Data(contentsOf:backgrounds.appendingPathComponent(name))
+    }
+}
+enum BloomRigRenderer {
+    static func render(recipe:BloomRigRecipe,canvas:String,seconds:Double,ffmpeg:String,report:@escaping @Sendable(String) async->Void) async throws->RIFEClipResult {
+        let fm=FileManager.default
+        let root=fm.temporaryDirectory.appendingPathComponent("StoryBloom-Rig-"+UUID().uuidString,isDirectory:true)
+        let width=canvas=="16:9" ? 1280 : 720
+        let height=canvas=="9:16" ? 1280 : 720
+        let count=max(2,Int(seconds*30))
+        let keyData=try JSONEncoder().encode(recipe.rig)
+        let key=ProductionCache.key("rig-v3|\(canvas)|\(seconds)|\(recipe.action.rawValue)",reference:keyData+recipe.background)
+        if let clip=ProductionCache.read(key) { return RIFEClipResult(video:clip.video,poster:clip.poster,name:recipe.action.rawValue,duration:clip.duration) }
+        try BloomDisk.require(Int64(width*height)*Int64(count)*4+128_000_000,at:fm.temporaryDirectory)
+        try fm.createDirectory(at:root,withIntermediateDirectories:true)
+        defer { try? fm.removeItem(at:root) }
+        guard let bg=BloomFrameTools.decode(recipe.background),let body=BloomFrameTools.decode(recipe.rig.body.image) else { throw RenderError(message:"背景或身体图层无效") }
+        let rig=recipe.rig
+        let layers:[(BloomRigLayer,CGImage,String)]=[(rig.leftLeg,"leftLeg"),(rig.rightLeg,"rightLeg"),(Optional(rig.body),"body"),(rig.leftArm,"leftArm"),(rig.rightArm,"rightArm"),(rig.head,"head")].compactMap { item in
+            guard let layer=item.0,let image=BloomFrameTools.decode(layer.image) else { return nil }; return (layer,image,item.1)
+        }
+        guard !layers.isEmpty,body.width>0 else { throw RenderError(message:"图层无法读取") }
+        var poster=Data()
+        for i in 0..<count {
+            try Task.checkCancellation()
+            let t=Double(i)/30
+            guard let c=CGContext(data:nil,width:width,height:height,bitsPerComponent:8,bytesPerRow:0,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { throw RenderError(message:"无法创建本地动画画布") }
+            let w=CGFloat(width),h=CGFloat(height)
+            c.interpolationQuality = .high
+            let scale=max(w/CGFloat(bg.width),h/CGFloat(bg.height))
+            let bw=CGFloat(bg.width)*scale,bh=CGFloat(bg.height)*scale
+            c.draw(bg,in:CGRect(x:(w-bw)/2,y:(h-bh)/2,width:bw,height:bh))
+            let unit=min(w,h)*0.72
+            let baseX=(w-unit)/2,baseY=(h-unit)/2
+            let cycle=sin(t*2*Double.pi)
+            var travel=0.0, lift=0.0
+            if recipe.action == .walk { travel=0.11*sin(t*0.65); lift=0.009*abs(sin(t*2*Double.pi)) }
+            if recipe.action == .jump { lift=0.14*max(0,sin(t*Double.pi)) }
+            for (layer,image,name) in layers {
+                var angle=0.0
+                switch recipe.action {
+                case .wave: if name=="rightArm" { angle = 0.24*sin(t*4*Double.pi) }
+                case .brush: if name=="rightArm" { angle = 0.055*sin(t*5*Double.pi) }
+                case .nod: if name=="head" { angle = 0.065*cycle }
+                case .walk:
+                    if name=="leftLeg" || name=="rightArm" { angle = 0.24*cycle }
+                    if name=="rightLeg" || name=="leftArm" { angle = -0.24*cycle }
+                case .idle: if name=="head" { angle = 0.012*cycle }
+                case .jump: if name.hasSuffix("Arm") { angle = 0.1*cycle }
+                }
+                let x=baseX+CGFloat(layer.x+travel)*unit
+                let y=baseY+CGFloat(layer.y+lift)*unit
+                let lw=CGFloat(layer.width)*unit,lh=CGFloat(layer.height)*unit
+                let px=CGFloat(layer.pivotX)*lw,py=CGFloat(layer.pivotY)*lh
+                c.saveGState(); c.translateBy(x:x+px,y:y+py); c.rotate(by:CGFloat(angle))
+                c.draw(image,in:CGRect(x:-px,y:-py,width:lw,height:lh)); c.restoreGState()
+            }
+            guard let image=c.makeImage() else { throw RenderError(message:"本地动画渲染失败") }
+            let png=RIFEStudioEngine.png(image)
+            if i==0 { poster=png }
+            try png.write(to:root.appendingPathComponent(String(format:"%06d.png",i)))
+            if i%30==0 { await report("骨骼渲染 \(i)/\(count) 帧") }
+        }
+        let out=root.appendingPathComponent("rig.mp4")
+        try await RIFEStudioEngine.command(ffmpeg,args:["-y","-framerate","30","-i",root.appendingPathComponent("%06d.png").path,"-c:v","libx264","-preset","medium","-crf","17","-pix_fmt","yuv420p","-movflags","+faststart",out.path],cwd:root,log:root.appendingPathComponent("rig.log"))
+        let video=try Data(contentsOf:out)
+        let duration=Double(count)/30
+        try? ProductionCache.write(CachedStoryClip(video:video,poster:poster,duration:duration),key:key)
+        return RIFEClipResult(video:video,poster:poster,name:recipe.action.rawValue,duration:duration)
+    }
+}
+private struct BloomShotEngineFields:View {
+    @Binding var shot:ProductionShot
+    let cast:[BloomCastMember]
+    var body:some View {
+        VStack(alignment:.leading,spacing:8) {
+            Picker("动画引擎",selection:Binding(get:{shot.engine ?? "自动"},set:{shot.engine=$0})) {
+                Text("自动").tag("自动"); Text("本地骨骼").tag("本地骨骼"); Text("AI＋RIFE").tag("AI＋RIFE")
+            }
+            if shot.engine != "AI＋RIFE" {
+                Picker("单人动作角色",selection:Binding(get:{shot.actorID ?? ""},set:{shot.actorID=$0.isEmpty ? nil : $0})) {
+                    Text("不指定").tag("")
+                    ForEach(cast) { member in Text(member.name).tag(member.id) }
+                }
+                Picker("固定背景",selection:Binding(get:{shot.backgroundName ?? ""},set:{shot.backgroundName=$0.isEmpty ? nil : $0})) {
+                    Text("不指定").tag("")
+                    ForEach(BloomRigStore.names(),id:\.self) { name in Text(name).tag(name) }
+                }
+                Menu("使用标准动作") {
+                    ForEach(BloomRigAction.allCases) { action in Button(action.rawValue) { shot.action=action.rawValue } }
+                }
+                Text("仅适用于单人标准动作；多角色互动请选 AI＋RIFE。").font(.caption)
+            }
+        }
+    }
+}
+private struct BloomBackgroundPane:View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var names:[String]=[]
+    @State private var message=""
+    var body:some View {
+        VStack(alignment:.leading,spacing:12) {
+            Text("固定背景素材").font(.title2.bold())
+            Text("导入不含人物的场景图，供每集本地骨骼动画复用。").foregroundStyle(.secondary)
+            List(names,id:\.self) { name in Text(name) }
+            Text(message).font(.caption)
+            HStack { Button("关闭") { dismiss() }; Spacer(); Button("导入背景",action:add).buttonStyle(.borderedProminent) }
+        }.padding(20).frame(width:520,height:360).onAppear{names=BloomRigStore.names()}
+    }
+    func add() {
+        let p=NSOpenPanel(); p.allowedContentTypes=[.image]; p.allowsMultipleSelection=true
+        guard p.runModal() == .OK else { return }
+        do {
+            try FileManager.default.createDirectory(at:BloomRigStore.backgrounds,withIntermediateDirectories:true)
+            for url in p.urls {
+                guard let data=try? Data(contentsOf:url),let jpeg=BloomQualityImage.jpeg(data) else { continue }
+                let name=url.deletingPathExtension().lastPathComponent+"-"+String(UUID().uuidString.prefix(8))+".jpg"
+                try jpeg.write(to:BloomRigStore.backgrounds.appendingPathComponent(name),options:.atomic)
+            }
+            names=BloomRigStore.names(); message="背景已保存"
+        } catch { message=error.localizedDescription }
+    }
+}
+private struct BloomRigEditor:View {
+    let member:BloomCastMember
+    @Environment(\.dismiss) private var dismiss
+    @State private var parts:[String:BloomRigLayer]=[:]
+    @State private var selected="body"
+    @State private var message="导入透明 PNG 分层；坐标与关节轴可调整。"
+    @State private var testing=false
+    @State private var action:BloomRigAction = .wave
+    @State private var background=""
+    @AppStorage("rife.ffmpeg") private var ffmpeg=""
+    @State private var player:AVPlayer?
+    @State private var temp:URL?
+    @State private var task:Task<Void,Never>?
+    let slots=["body","head","leftArm","rightArm","leftLeg","rightLeg"]
+    let labels=["身体","头部","左臂","右臂（可含牙刷）","左腿","右腿"]
+    var body:some View {
+        VStack(alignment:.leading,spacing:12) {
+            Text(member.name+" · 骨骼角色").font(.title2.bold())
+            Text("透明部件需分别准备；自动前景抠图仅生成整体角色，不会自动拆出四肢。").font(.caption).foregroundStyle(.secondary)
+            HStack(alignment:.top,spacing:15) {
+                VStack(alignment:.leading,spacing:8) {
+                    Picker("图层",selection:$selected) { ForEach(slots.indices,id:\.self) { i in Text(labels[i]).tag(slots[i]) } }
+                    Button("导入透明图层",action:importPart)
+                    Button("自动提取整个角色前景",action:extractForeground).disabled(testing)
+                    if let layer=parts[selected] {
+                        if let im=NSImage(data:layer.image) { Image(nsImage:im).resizable().scaledToFit().frame(height:90) }
+                        BloomRigSliders(layer:Binding(get:{parts[selected] ?? layer},set:{parts[selected]=$0}))
+                        Button("移除当前图层") { parts.removeValue(forKey:selected) }
+                    }
+                }.frame(width:300).disabled(testing)
+                VStack {
+                    if let player { VideoPlayer(player:player).frame(width:310,height:330) }
+                    else { BloomRigCanvas(parts:parts).frame(width:310,height:330) }
+                    Picker("测试动作",selection:$action) { ForEach(BloomRigAction.allCases) { Text($0.rawValue).tag($0) } }
+                    Picker("测试背景",selection:$background) {
+                        Text("选择背景").tag("")
+                        ForEach(BloomRigStore.names(),id:\.self) { Text($0).tag($0) }
+                    }
+                    Button("本地动作预览",action:test).disabled(testing || background.isEmpty || parts["body"] == nil)
+                }
+            }
+            Text(message).font(.caption).textSelection(.enabled)
+            HStack {
+                Button("关闭") { dismiss() }
+                Spacer()
+                Button("保存角色骨骼",action:save).buttonStyle(.borderedProminent).disabled(testing || parts["body"] == nil)
+            }
+        }.padding(20).frame(width:680,height:660)
+        .onAppear {
+            if let rig=try? BloomRigStore.read(member.id) {
+                parts["body"]=rig.body; parts["head"]=rig.head; parts["leftArm"]=rig.leftArm; parts["rightArm"]=rig.rightArm; parts["leftLeg"]=rig.leftLeg; parts["rightLeg"]=rig.rightLeg
+            }
+        }.onDisappear { task?.cancel(); player?.pause(); if let temp { try? FileManager.default.removeItem(at:temp) } }
+    }
+    func makeRig()throws->BloomRigAsset {
+        guard let body=parts["body"] else { throw RenderError(message:"请先导入身体图层") }
+        return BloomRigAsset(actorID:member.id,body:body,head:parts["head"],leftArm:parts["leftArm"],rightArm:parts["rightArm"],leftLeg:parts["leftLeg"],rightLeg:parts["rightLeg"])
+    }
+    func defaultLayer(_ data:Data,slot:String)->BloomRigLayer {
+        let image=BloomFrameTools.decode(data)
+        let ratio=Double(image?.width ?? 1)/Double(max(1,image?.height ?? 1))
+        let height=slot=="body" ? 0.85 : 0.25
+        let width=min(1,height*ratio)
+        return BloomRigLayer(image:data,x:(1-width)/2,y:(1-height)/2,width:width,height:height,pivotX:0.5,pivotY:0.85)
+    }
+    func importPart() {
+        let p=NSOpenPanel(); p.allowedContentTypes=[.png]
+        guard p.runModal() == .OK,let url=p.url else { return }
+        do { let data=try Data(contentsOf:url); guard BloomFrameTools.decode(data) != nil else { throw RenderError(message:"图片无效") }; parts[selected]=defaultLayer(data,slot:selected); message="图层已导入，请调整位置及关节轴" } catch { message=error.localizedDescription }
+    }
+    func extractForeground() {
+        guard #available(macOS 14.0,*) else { message="自动前景提取需要 macOS 14 或更新版本"; return }
+        do {
+            let handler=VNImageRequestHandler(data:member.image,options:[:])
+            let request=VNGenerateForegroundInstanceMaskRequest()
+            try handler.perform([request])
+            guard let result=request.results?.first else { throw RenderError(message:"未检测到独立前景") }
+            let buffer=try result.generateMaskedImage(ofInstances:result.allInstances,from:handler,croppedToInstancesExtent:true)
+            let ci=CIImage(cvPixelBuffer:buffer)
+            guard let image=CIContext().createCGImage(ci,from:ci.extent) else { throw RenderError(message:"前景提取失败") }
+            let data=RIFEStudioEngine.png(image)
+            guard !data.isEmpty else { throw RenderError(message:"前景编码失败") }
+            parts["body"]=defaultLayer(data,slot:"body"); selected="body"; message="已提取整体前景；四肢和头部需独立透明素材才能关节运动。"
+        } catch { message=error.localizedDescription }
+    }
+    func save() { do { try BloomRigStore.write(makeRig()); message="角色骨骼已保存，可在故事分镜中复用" } catch { message=error.localizedDescription } }
+    func test() {
+        do {
+            let rig=try makeRig()
+            guard rig.supports(action) else { throw RenderError(message:"此动作缺少必要图层") }
+            let recipe=BloomRigRecipe(rig:rig,background:try BloomRigStore.readBackground(background),action:action)
+            let binary=ffmpeg.isEmpty ? RIFEStudioEngine.locateFFmpeg() : ffmpeg
+            guard FileManager.default.isExecutableFile(atPath:binary) else { throw RenderError(message:"请配置 FFmpeg") }
+            testing=true
+            task=Task {
+                defer { testing=false }
+                do {
+                    let clip=try await BloomRigRenderer.render(recipe:recipe,canvas:"1:1",seconds:3,ffmpeg:binary,report:{ value in await MainActor.run { message=value } })
+                    try Task.checkCancellation()
+                    player?.pause(); if let temp { try? FileManager.default.removeItem(at:temp) }
+                    let url=FileManager.default.temporaryDirectory.appendingPathComponent("RigPreview-"+UUID().uuidString+".mp4")
+                    try clip.video.write(to:url); temp=url; player=AVPlayer(url:url); player?.play(); message="本地预览完成"
+                } catch { message=error.localizedDescription }
+            }
+        } catch { message=error.localizedDescription }
+    }
+}
+private struct BloomRigSliders:View {
+    @Binding var layer:BloomRigLayer
+    var body:some View {
+        VStack {
+            HStack { Text("横向"); Slider(value:$layer.x,in:-0.5...1.5) }
+            HStack { Text("纵向"); Slider(value:$layer.y,in:-0.5...1.5) }
+            HStack { Text("宽度"); Slider(value:$layer.width,in:0.05...1.5) }
+            HStack { Text("高度"); Slider(value:$layer.height,in:0.05...1.5) }
+            HStack { Text("轴 X"); Slider(value:$layer.pivotX,in:0...1) }
+            HStack { Text("轴 Y"); Slider(value:$layer.pivotY,in:0...1) }
+        }.font(.caption)
+    }
+}
+private struct BloomRigCanvas:View {
+    let parts:[String:BloomRigLayer]
+    var body:some View {
+        GeometryReader { geo in
+            let unit=min(geo.size.width,geo.size.height)
+            ZStack(alignment:.topLeading) {
+                Color.secondary.opacity(0.1)
+                ForEach(["leftLeg","rightLeg","body","leftArm","rightArm","head"],id:\.self) { key in
+                    if let layer=parts[key],let image=NSImage(data:layer.image) {
+                        Image(nsImage:image).resizable().frame(width:CGFloat(layer.width)*unit,height:CGFloat(layer.height)*unit)
+                            .position(x:CGFloat(layer.x+layer.width/2)*unit,y:CGFloat(1-layer.y-layer.height/2)*unit)
+                    }
+                }
+            }.clipped()
+        }
     }
 }
