@@ -5,6 +5,8 @@ import UniformTypeIdentifiers
 import CoreVideo
 import AudioToolbox
 import AVKit
+import Vision
+import CoreImage
 
 struct Scene: Identifiable, Codable, Sendable {
     var id = UUID()
@@ -19,6 +21,7 @@ struct Scene: Identifiable, Codable, Sendable {
     var fade: Bool? = nil
     var effect: String? = nil
     var sway: Bool? = nil
+    var animation: LocalAnimation? = nil
 }
 enum Motion: String, Codable, CaseIterable, Identifiable, Sendable {
     case still = "静止", zoomIn = "缓慢推进", zoomOut = "缓慢拉远", pan = "横向移动"
@@ -63,6 +66,7 @@ struct Studio: View {
     @State private var renderTask: Task<Void, Never>?
     @State private var previewURL: URL?
     @State private var showPreview = false
+    @State private var showAnimation = false
     @State private var synthesizer = AVSpeechSynthesizer()
     var index: Int? { scenes.firstIndex { $0.id == selection } }
     var body: some View {
@@ -72,6 +76,7 @@ struct Studio: View {
                 VStack(alignment: .leading) { Text("StoryBloom 绘本动画工坊").font(.title2.bold()); Text("儿童英语 · 动态绘本 · 本地制作").font(.caption).foregroundStyle(.secondary) }
                 Spacer()
                 Button("示例绘本", action: loadDemo).disabled(exporting)
+                Button("AI 动画工作台") { showAnimation = true }.disabled(index == nil || exporting)
                 Button("完整预览", action: fullPreview).disabled(scenes.isEmpty || exporting)
                 Button("导入图片", action: addImages).disabled(exporting)
                 Button("打开项目", action: openProject).disabled(exporting)
@@ -106,7 +111,7 @@ struct Studio: View {
                                 }.clipped().cornerRadius(10)
                             }.aspectRatio(9/16.0, contentMode: .fit)
                         }
-                        HStack { Button(playing ? "重新预览" : "预览动态") { start = Date(); playing = true }; Button("停止") { playing = false; synthesizer.stopSpeaking(at: .immediate) }; Button("试听英语") { let u = AVSpeechUtterance(string: scene.english); u.voice = AVSpeechSynthesisVoice(language: "en-US"); u.rate = 0.42; synthesizer.stopSpeaking(at: .immediate); synthesizer.speak(u) }.disabled(scene.english.isEmpty) }
+                        HStack { Button(playing ? "重新预览" : "预览动态") { start = Date(); playing = true }; Button("动作成片预览", action: previewAnimation).disabled(exporting || scene.animation == nil); Button("停止") { playing = false; synthesizer.stopSpeaking(at: .immediate) }; Button("试听英语") { let u = AVSpeechUtterance(string: scene.english); u.voice = AVSpeechSynthesisVoice(language: "en-US"); u.rate = 0.42; synthesizer.stopSpeaking(at: .immediate); synthesizer.speak(u) }.disabled(scene.english.isEmpty) }
                     } else { Spacer(); Image(systemName: "photo.on.rectangle.angled").font(.system(size: 64)).foregroundStyle(.pink.opacity(0.6)); Text("导入第一张绘本图片").foregroundStyle(.secondary); Spacer() }
                 }.padding(20).frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
                 ScrollView {
@@ -125,6 +130,10 @@ struct Studio: View {
                             }
                             Toggle("淡入淡出", isOn: Binding(get: { scenes[i].fade ?? false }, set: { scenes[i].fade = $0 }))
                             Toggle("整图轻摆", isOn: Binding(get: { scenes[i].sway ?? false }, set: { scenes[i].sway = $0 }))
+                            if let a = scenes[i].animation {
+                                Text("本地动作：\(a.action.rawValue)").font(.caption)
+                                Button("移除本地动作") { scenes[i].animation = nil }
+                            }
                         }
                         Divider(); Text("全局导出").font(.headline)
                         Toggle("自动英文配音", isOn: $speech)
@@ -150,6 +159,20 @@ struct Studio: View {
             }.frame(height: 65).disabled(exporting)
             Divider(); HStack { if exporting { ProgressView(value: progress).frame(width: 180); Button("取消") { renderTask?.cancel(); status = "正在取消…" } }; Text(status).font(.caption).textSelection(.enabled); Spacer() }.padding(12)
         }.onChange(of: selection) { _ in playing = false }
+        .sheet(isPresented: $showAnimation) {
+            if let i = index {
+                AnimationWorkbench(scene: scenes[i]) { animation, duration in
+                    guard let j = scenes.firstIndex(where: { $0.id == animation.sceneID }) else { return }
+                    scenes[j].animation = animation
+                    scenes[j].duration = duration
+                    scenes[j].motion = .still
+                    scenes[j].sway = false
+                    scenes[j].fade = false
+                    status = "已应用本地动作：\(animation.action.rawValue)"
+                    showAnimation = false
+                }
+            }
+        }
         .sheet(isPresented: $showPreview, onDismiss: {
             previewPlayer?.pause(); previewPlayer = nil
             if let url = previewURL { try? FileManager.default.removeItem(at: url) }
@@ -189,6 +212,11 @@ struct Studio: View {
         }
         selection = scenes.first?.id; status = "已载入六幕示例（示意图）"
     }
+    func previewAnimation() {
+        guard let i = index else { return }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        render(to: url, preview: true, only: [scenes[i]], silent: true)
+    }
     func fullPreview() {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
         render(to: url, preview: true)
@@ -198,8 +226,8 @@ struct Studio: View {
         guard p.runModal() == .OK, let url = p.url else { return }
         render(to: url, preview: false)
     }
-    func render(to url: URL, preview: Bool) {
-        let copy = scenes, v = voice, speechEnabled = speech
+    func render(to url: URL, preview: Bool, only: [Scene]? = nil, silent: Bool = false) {
+        let copy = only ?? scenes, v = voice, speechEnabled = speech && !silent
         exporting = true; playing = false; progress = 0; status = preview ? "正在生成完整预览…" : "正在本地渲染…"
         renderTask = Task.detached {
             do {
@@ -250,6 +278,7 @@ enum Renderer {
         let total = lengths.reduce(0,+); var frame = 0
         for (i, scene) in scenes.enumerated() {
             guard let im = NSImage(data: scene.image), let cg = im.cgImage(forProposedRect: nil, context: nil, hints: nil) else { throw RenderError(message: "图片无法读取：\(scene.name)") }
+            let animationEngine = scene.animation.map { LocalAnimationEngine(image: cg, animation: $0) }
             for n in 0..<lengths[i] {
                 try Task.checkCancellation()
                 while !input.isReadyForMoreMediaData { if writer.status == .failed || writer.status == .cancelled { throw writer.error ?? RenderError(message: "编码中断") }; try await Task.sleep(nanoseconds: 5_000_000) }
@@ -263,7 +292,8 @@ enum Renderer {
                     let scale = max(w/CGFloat(cg.width),h/CGFloat(cg.height))*zoom
                     let iw = CGFloat(cg.width)*scale, ih = CGFloat(cg.height)*scale
                     let x = (w-iw)/2 + (scene.motion == .pan ? (p-0.5)*w*0.09 : 0) + (scene.sway == true ? sin(p*2*CGFloat.pi)*w*0.008 : 0)
-                    c.draw(cg, in: CGRect(x:x,y:(h-ih)/2,width:iw,height:ih))
+                    let animated = animationEngine?.frame(seconds: Double(n)/Double(fps)) ?? cg
+                    c.draw(animated, in: CGRect(x:x,y:(h-ih)/2,width:iw,height:ih))
                     NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(cgContext: c, flipped: false)
                     if scene.sparkle {
                         let opacity = 0.45 + 0.45*pow(sin(p*18),2)
@@ -435,6 +465,215 @@ enum Renderer {
         await w.finishWriting()
         guard w.status == .completed else {
             throw RenderError(message: "MP4 封装完成失败：\(w.error.map { diagnostic($0) } ?? "unknown")")
+        }
+    }
+}
+
+
+// Local region animation: Vision proposes regions; deterministic Core Image warps
+// preserve the original illustration rather than regenerating every frame.
+enum LocalAction: String, CaseIterable, Codable, Identifiable, Sendable {
+    case brush = "认真刷牙", wave = "挥手打招呼", nod = "轻轻点头", blink = "自然眨眼", talk = "开口说话", breathe = "轻微呼吸"
+    var id: String { rawValue }
+    var hint: String {
+        switch self {
+        case .brush: return "圈选拿牙刷的手、牙刷及相邻前臂；原图必须已经有牙刷。"
+        case .wave: return "圈选举起的手和前臂。"
+        case .nod: return "圈选头部及颈部。"
+        case .blink: return "圈选一只眼睛或一对眼睛。"
+        case .talk: return "圈选嘴巴及周围区域；这是节奏式口部变形，不是语音同步。"
+        case .breathe: return "圈选胸口或身体。"
+        }
+    }
+}
+struct MotionRegion: Codable, Identifiable, Sendable {
+    var id = UUID()
+    // Coordinates normalized to the original image, origin at top left.
+    var x: Double = 0.5
+    var y: Double = 0.5
+    var radius: Double = 0.16
+}
+struct LocalAnimation: Codable, Sendable {
+    var sceneID: UUID
+    var action: LocalAction = .brush
+    var regions: [MotionRegion] = [MotionRegion()]
+    var intensity: Double = 0.45
+}
+enum LocalVision {
+    static func suggest(_ data: Data, action: LocalAction) throws -> [MotionRegion] {
+        let handler = VNImageRequestHandler(data: data, options: [:])
+        if action == .brush || action == .wave || action == .breathe {
+            let request = VNDetectHumanBodyPoseRequest()
+            try handler.perform([request])
+            let found = (request.results ?? []).compactMap { observation -> MotionRegion? in
+                guard let points = try? observation.recognizedPoints(.all) else { return nil }
+                if action == .breathe {
+                    guard let l = points[.leftShoulder], let r = points[.rightShoulder], l.confidence > 0.2, r.confidence > 0.2 else { return nil }
+                    return MotionRegion(x: Double((l.location.x+r.location.x)/2), y: Double(1-(l.location.y+r.location.y)/2)+0.1, radius: 0.17)
+                }
+                let wrists = [points[.leftWrist],points[.rightWrist]].compactMap { $0 }.filter { $0.confidence > 0.25 }
+                guard let wrist = wrists.max(by: { $0.location.y < $1.location.y }) else { return nil }
+                return MotionRegion(x: Double(wrist.location.x), y: Double(1-wrist.location.y), radius: 0.12)
+            }
+            if !found.isEmpty { return found }
+        }
+        if action == .nod || action == .blink || action == .talk {
+            let request = VNDetectFaceRectanglesRequest()
+            try handler.perform([request])
+            return (request.results ?? []).map { face in
+                let b = face.boundingBox
+                let y = action == .blink ? b.minY + b.height*0.65 : action == .talk ? b.minY+b.height*0.25 : b.midY
+                return MotionRegion(x: Double(b.midX), y: Double(1-y), radius: Double(max(b.width,b.height)) * (action == .nod ? 0.65 : 0.24))
+            }
+        }
+        return []
+    }
+}
+final class LocalAnimationEngine {
+    private let input: CIImage
+    private let original: CGImage
+    private let animation: LocalAnimation
+    private let context = CIContext(options: [.cacheIntermediates: false])
+    private let kernel = CIWarpKernel(source: """
+        kernel vec2 localMotion(vec2 center, float radius, vec2 shift, float squeeze) {
+            vec2 p = destCoord();
+            vec2 q = p - center;
+            float w = 1.0 - smoothstep(0.0, radius, length(q));
+            w = w*w;
+            return p - shift*w + vec2(0.0, q.y*squeeze*w);
+        }
+        """)
+    init(image: CGImage, animation: LocalAnimation) {
+        original = image; input = CIImage(cgImage: image); self.animation = animation
+    }
+    func frame(seconds: Double) -> CGImage {
+        guard let kernel else { return original }
+        var image = input
+        let extent = input.extent
+        let unit = min(extent.width, extent.height)
+        let a = CGFloat(max(0,min(1,animation.intensity)))
+        for region in animation.regions {
+            let radius = max(8, CGFloat(region.radius)*unit)
+            let center = CIVector(x: CGFloat(region.x)*extent.width, y: (1-CGFloat(region.y))*extent.height)
+            let t = CGFloat(seconds)
+            var dx: CGFloat = 0, dy: CGFloat = 0, squeeze: CGFloat = 0
+            switch animation.action {
+            case .brush: dx = sin(t*2*CGFloat.pi*2.4)*radius*0.16*a; dy = cos(t*2*CGFloat.pi*2.4)*radius*0.045*a
+            case .wave: dx = sin(t*2*CGFloat.pi*1.5)*radius*0.23*a
+            case .nod: dy = sin(t*2*CGFloat.pi*0.85)*radius*0.15*a
+            case .blink:
+                let phase = t.truncatingRemainder(dividingBy: 2.7)
+                squeeze = max(0,1-abs(phase-1.1)/0.12)*2.5*a
+            case .talk: squeeze = sin(t*2*CGFloat.pi*3)*0.7*a
+            case .breathe: dy = sin(t*2*CGFloat.pi*0.6)*radius*0.08*a
+            }
+            if let next = kernel.apply(extent: extent, roiCallback: { _, rect in rect.insetBy(dx: -radius, dy: -radius) }, image: image.clampedToExtent(), arguments: [center, radius, CIVector(x: dx,y: dy), squeeze]) {
+                image = next.cropped(to: extent)
+            }
+        }
+        return context.createCGImage(image, from: extent) ?? original
+    }
+}
+struct AnimationWorkbench: View {
+    let scene: Scene
+    let apply: (LocalAnimation, Double) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var config: LocalAnimation
+    @State private var duration: Double = 4
+    @State private var selected = 0
+    @State private var message = "点击自动识别，或在图片上点击需要运动的部位。"
+    @State private var busy = false
+    @State private var player: AVPlayer?
+    @State private var previewFile: URL?
+    @State private var task: Task<Void,Never>?
+    init(scene: Scene, apply: @escaping (LocalAnimation, Double) -> Void) {
+        self.scene = scene; self.apply = apply
+        _config = State(initialValue: scene.animation ?? LocalAnimation(sceneID: scene.id))
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("AI 动画工作台 · 本地智能 2D").font(.title2.bold())
+            Text("Vision 辅助定位 + 原画局部变形。无需联网，不生成新肢体或道具。").font(.caption).foregroundStyle(.secondary)
+            HStack(alignment: .top, spacing: 20) {
+                if let player {
+                    VideoPlayer(player: player).frame(width: 320,height: 500)
+                } else if let image = NSImage(data: scene.image) {
+                    GeometryReader { geo in
+                        let scale = min(geo.size.width/max(1,image.size.width),geo.size.height/max(1,image.size.height))
+                        let w = image.size.width*scale, h = image.size.height*scale
+                        ZStack(alignment: .topLeading) {
+                            Image(nsImage: image).resizable().frame(width:w,height:h)
+                            ForEach(Array(config.regions.enumerated()), id: \.element.id) { i, region in
+                                Circle().stroke(i == selected ? Color.pink : Color.cyan,lineWidth: 2)
+                                    .frame(width: CGFloat(region.radius)*min(w,h)*2,height: CGFloat(region.radius)*min(w,h)*2)
+                                    .position(x:CGFloat(region.x)*w,y:CGFloat(region.y)*h)
+                                    .allowsHitTesting(false)
+                            }
+                            Color.clear.contentShape(Rectangle()).gesture(DragGesture(minimumDistance:0).onEnded { value in
+                                guard config.regions.indices.contains(selected) else { return }
+                                config.regions[selected].x = Double(max(0,min(1,value.location.x/w)))
+                                config.regions[selected].y = Double(max(0,min(1,value.location.y/h)))
+                            })
+                        }.frame(width:w,height:h).position(x:geo.size.width/2,y:geo.size.height/2)
+                    }.frame(width:320,height:500)
+                }
+                VStack(alignment:.leading,spacing:12) {
+                    Picker("动作模板",selection:$config.action) { ForEach(LocalAction.allCases) { Text($0.rawValue).tag($0) } }
+                    Text(config.action.hint).font(.caption)
+                    Button("AI 自动识别运动区域",action:detect).disabled(busy)
+                    HStack {
+                        Button("添加区域") { config.regions.append(MotionRegion()); selected = config.regions.count-1 }.disabled(config.regions.count >= 8)
+                        Button("删除区域") { if config.regions.count>1 { config.regions.remove(at:selected); selected = 0 } }.disabled(config.regions.count <= 1)
+                    }
+                    Picker("编辑区域",selection:$selected) {
+                        ForEach(config.regions.indices,id:\.self) { i in Text("区域 \(i+1)").tag(i) }
+                    }
+                    if config.regions.indices.contains(selected) {
+                        Text("区域大小"); Slider(value:$config.regions[selected].radius,in:0.04...0.4)
+                    }
+                    Text("动作幅度"); Slider(value:$config.intensity,in:0.1...1)
+                    Picker("动画时长",selection:$duration) { ForEach([2.0,4.0,6.0,8.0],id:\.self) { n in Text("\(Int(n)) 秒").tag(n) } }.pickerStyle(.segmented)
+                    Text(message).font(.caption).foregroundStyle(.secondary)
+                    if busy { ProgressView(); Button("取消生成") { task?.cancel() } }
+                    Button(player == nil ? "生成动画预览" : "重新生成",action:generate).disabled(busy)
+                    if player != nil { Button("返回区域编辑") { clearPreview() } }
+                    Spacer()
+                }.frame(width:300)
+            }
+            HStack { Button("关闭") { task?.cancel(); dismiss() }; Spacer(); Button("应用到当前分镜") { apply(config,duration); dismiss() }.buttonStyle(.borderedProminent).disabled(busy) }
+        }.padding(20).frame(width:700,height:640)
+        .onDisappear { task?.cancel(); clearPreview() }
+    }
+    func detect() {
+        clearPreview()
+        do {
+            let regions = try LocalVision.suggest(scene.image,action:config.action)
+            if regions.isEmpty { message = "未识别到可靠区域，请手动点击图片定位。" }
+            else { config.regions = Array(regions.prefix(8)); selected = 0; message = "已找到 \(config.regions.count) 个候选区域，请检查位置。" }
+        } catch { message = "自动识别失败，请手动定位：\(error.localizedDescription)" }
+    }
+    func clearPreview() {
+        player?.pause(); player = nil
+        if let previewFile { try? FileManager.default.removeItem(at:previewFile) }
+        previewFile = nil
+    }
+    func generate() {
+        clearPreview()
+        var shot = scene
+        shot.animation = config; shot.duration = duration; shot.motion = .still; shot.fade = false; shot.sway = false
+        shot.english = ""; shot.chinese = ""; shot.effect = nil; shot.sparkle = false
+        let snapshot = shot
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".mp4")
+        busy = true; message = "正在本地生成动作片段…"
+        task = Task.detached {
+            do {
+                try await Renderer.run([snapshot],voice:"Samantha",speech:false,output:url) { _ in }
+                try Task.checkCancellation()
+                await MainActor.run { previewFile = url; let p = AVPlayer(url:url); player = p; p.play(); busy = false; message = "预览已生成，可应用到分镜。" }
+            } catch {
+                try? FileManager.default.removeItem(at:url)
+                await MainActor.run { busy = false; message = error is CancellationError ? "已取消" : Renderer.diagnostic(error) }
+            }
         }
     }
 }
