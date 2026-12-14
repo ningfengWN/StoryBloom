@@ -1742,7 +1742,18 @@ enum StoryTextAPI {
         req.httpBody=try JSONSerialization.data(withJSONObject:["model":model,"input":[["role":"user","content":content]],"text":["format":["type":"json_object"]],"store":false])
         let (data,response)=try await URLSession.shared.data(for:req)
         let root=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any]
-        guard let http=response as? HTTPURLResponse,(200..<300).contains(http.statusCode) else { throw RenderError(message:(root?["error"] as? [String:Any])?["message"] as? String ?? "Responses 请求失败：请检查权限及额度") }
+        guard let http=response as? HTTPURLResponse else { throw RenderError(message:"未收到有效 HTTP 响应") }
+        guard (200..<300).contains(http.statusCode) else {
+            let detail=(root?["error"] as? [String:Any])?["message"] as? String ?? "请检查网络、权限及额度"
+            let hint: String
+            switch http.statusCode {
+            case 401: hint="API Key 无效或已过期"
+            case 403: hint="请确认密钥具有 Responses Request 权限"
+            case 429: hint="请检查 API 余额或请求频率"
+            default: hint="Responses 请求失败"
+            }
+            throw RenderError(message:"HTTP \(http.statusCode) · \(hint)：\(detail)")
+        }
         guard root?["status"] as? String == "completed",let outputs=root?["output"] as? [[String:Any]] else { throw RenderError(message:"模型没有完成输出") }
         let text=outputs.flatMap { ($0["content"] as? [[String:Any]]) ?? [] }.filter { $0["type"] as? String == "output_text" }.compactMap { $0["text"] as? String }.joined()
         guard !text.isEmpty else { throw RenderError(message:"模型未返回有效 JSON") }
@@ -1805,6 +1816,11 @@ struct ProductionWorkbench: View {
     @State private var reference:Data?
     @State private var referenceName=""
     @State private var busy=false
+    @State private var stage = 0
+    @State private var startedAt = Date()
+    @State private var showPlanConfirmation = false
+    @State private var showProduceConfirmation = false
+    @State private var activeShot: UUID?
     @State private var message="先规划分镜，再确认预算并生成。"
     @State private var calls=0
     @State private var bytes=0
@@ -1813,74 +1829,166 @@ struct ProductionWorkbench: View {
     @State private var movieURL:URL?
     @State private var player:AVPlayer?
     var ordered:[Scene] { plan.compactMap { generated[$0.id] } }
-    var body:some View {
-        VStack(alignment:.leading,spacing:12) {
-            Text("StoryBloom · AI 故事工厂").font(.title2.bold())
-            Text("故事 → 双语分镜 → 云端动作关键帧 → 本地 RIFE → 完整绘本").foregroundStyle(.secondary)
-            HStack(alignment:.top,spacing:18) {
-                settingsPane
-                queuePane
+    private var engineReady: Bool {
+        let fm = FileManager.default
+        return fm.isExecutableFile(atPath:rife) && fm.isExecutableFile(atPath:ffmpeg) && fm.fileExists(atPath:URL(fileURLWithPath:rife).deletingLastPathComponent().appendingPathComponent(rifeModel).path)
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:16) {
+            Text("AI 故事工厂").font(.largeTitle.bold())
+            Text("从一个故事到完整的儿童英语动画").foregroundStyle(.secondary)
+            steps
+            Divider()
+            ScrollView {
+                VStack(alignment:.leading,spacing:16) {
+                    switch stage {
+                    case 0: storyPane
+                    case 1: reviewPane
+                    default: productionPane
+                    }
+                }.padding(4).frame(maxWidth:.infinity,alignment:.leading)
             }
-            Text(message).font(.caption).textSelection(.enabled)
-            HStack {
-                Button("关闭") { task?.cancel(); dismiss() }
-                Spacer()
-                Button("批量生成 / 继续",action:produce).buttonStyle(.borderedProminent).disabled(busy || plan.isEmpty || ordered.count==plan.count || key.isEmpty || rife.isEmpty || ffmpeg.isEmpty)
-                Button("完整成片预览",action:preview).disabled(busy || ordered.isEmpty)
-                Button("导入已完成分镜") { apply(ordered); dismiss() }.disabled(busy || ordered.isEmpty)
-            }
-        }.padding(20).frame(width:860,height:700)
+            statusPane
+            Divider()
+            footer
+        }.padding(24).frame(minWidth:840,idealWidth:900,minHeight:660,idealHeight:730)
         .onAppear { if ffmpeg.isEmpty { ffmpeg=RIFEStudioEngine.locateFFmpeg() } }
         .onDisappear { task?.cancel(); cleanMovie() }
+        .confirmationDialog("生成双语分镜？",isPresented:$showPlanConfirmation,titleVisibility:.visible) {
+            Button("确认并规划",action:makePlan)
+            Button("取消",role:.cancel) { message="已取消分镜规划" }
+        } message: { Text("将调用一次 Responses API，可能产生费用。") }
+        .confirmationDialog("开始制作动画？",isPresented:$showProduceConfirmation,titleVisibility:.visible) {
+            Button("确认制作",action:produce)
+            Button("取消",role:.cancel) { message="已取消制作" }
+        } message: { Text("本轮最多 \(maxRequests) 次图片请求，缓存命中无需重复出图。") }
         .sheet(isPresented:$showMovie,onDismiss:cleanMovie) {
             VStack { if let player { VideoPlayer(player:player).frame(width:400,height:560) }; Button("关闭") { showMovie=false } }.padding()
         }
     }
-    private var settingsPane: some View {
-                ScrollView {
-                    VStack(alignment:.leading,spacing:10) {
-                        SecureField("OpenAI API Key",text:$key)
-                        Button("保存到钥匙串") { message=StoryKeychain.save(key) ? "已安全保存" : "密钥保存失败" }
-                        TextField("故事规划模型",text:$textModel)
-                        TextField("图像模型",text:$imageModel)
-                        Text("故事内容").font(.headline)
-                        TextEditor(text:$story).frame(height:100).border(Color.secondary.opacity(0.25))
-                        Stepper("目标分镜数：\(desired)",value:$desired,in:2...60)
-                        TextField("固定角色",text:$character)
-                        TextField("固定画风",text:$style)
-                        Picker("刷牙用手",selection:$hand) { Text("右手").tag("right"); Text("左手").tag("left") }
-                        HStack { Button("角色参考图") { pickReference() }; Text(referenceName).lineLimit(1).font(.caption) }
-                        Button("AI 规划双语分镜",action:makePlan).disabled(key.isEmpty || story.isEmpty)
-                        Button("导入分镜 JSON",action:importPlan)
-                        Button("保存分镜计划 JSON",action:savePlan).disabled(plan.isEmpty)
-                        Divider()
-                        Stepper("本轮最多图片请求：\(maxRequests)",value:$maxRequests,in:1...60)
-                        TextField("每次图片预估费用（美元，可选）",text:$perRequestCost)
-                        if let cost=Double(perRequestCost),cost>=0,cost.isFinite { Text("图片请求预算约 $\(cost*Double(maxRequests),specifier:"%.2f")（不含规划/审查）").font(.caption) }
-                        Text("传输正文预算：\(Int(trafficBudget)) MB")
-                        Slider(value:$trafficBudget,in:10...1000,step:10)
-                        Text("流量仅为软限制，单次请求完成后检查。图片请求数为硬上限；服务端失败也计入请求次数。").font(.caption).foregroundStyle(.secondary)
-                        TextField("RIFE 程序",text:$rife)
-                        TextField("RIFE 模型",text:$rifeModel)
-                        TextField("FFmpeg",text:$ffmpeg)
-                        Button("查找 FFmpeg") { ffmpeg=RIFEStudioEngine.locateFFmpeg() }
-                    }.disabled(busy)
-                }.frame(width:360,height:520)
+    private var steps: some View {
+        HStack(spacing:10) {
+            ForEach(0..<3) { index in
+                Button {
+                    stage=index
+                } label: {
+                    HStack {
+                        Image(systemName:stage>index ? "checkmark.circle.fill" : "\(index+1).circle.fill")
+                        Text(["输入故事","确认分镜","制作动画"][index]).font(.headline)
+                        Spacer()
+                    }.padding(12).background(stage==index ? Color.pink.opacity(0.16) : Color.secondary.opacity(0.07)).cornerRadius(10)
+                }.buttonStyle(.plain).disabled(busy || (index>0 && plan.isEmpty))
+            }
+        }
     }
-
-    private var queuePane: some View {
-                VStack(alignment:.leading) {
-                    Text("分镜队列 · \(generated.count)/\(plan.count)").font(.headline)
-                    ScrollView {
-                        LazyVStack(alignment:.leading,spacing:8) {
-                            ForEach(Array(plan.enumerated()), id: \.element.id) { entry in
-                                ProductionShotRow(number: entry.offset + 1, shot: entry.element, scene: generated[entry.element.id])
-                            }
-                        }
-                    }.frame(height:440)
-                    Text("本轮图片请求 \(calls)/\(maxRequests) · 已统计成功请求正文 \(Double(bytes)/1_000_000,specifier:"%.2f") MB").font(.caption)
-                    if busy { ProgressView(); Button("取消当前任务") { task?.cancel() } }
-                }.frame(width:440)
+    private var storyPane: some View {
+        VStack(alignment:.leading,spacing:14) {
+            Text("1. 你想讲一个什么故事？").font(.title2.bold())
+            TextEditor(text:$story).font(.body).frame(height:140).padding(8).background(Color.secondary.opacity(0.06)).cornerRadius(10)
+            Stepper("计划分镜：\(desired) 幕",value:$desired,in:2...60)
+            Text("AI 将自动生成每幕画面、动作、英文短句和中文翻译。").font(.caption).foregroundStyle(.secondary)
+            GroupBox("角色和画风") {
+                VStack(alignment:.leading,spacing:10) {
+                    TextField("角色描述",text:$character)
+                    TextField("画风",text:$style)
+                    HStack {
+                        if let reference,let image=NSImage(data:reference) { Image(nsImage:image).resizable().scaledToFit().frame(width:72,height:72) }
+                        Button("选择角色参考图",action:pickReference)
+                        Text(referenceName.isEmpty ? "可选" : referenceName).font(.caption)
+                    }
+                }.padding(8)
+            }
+            DisclosureGroup("AI 服务设置") {
+                VStack(alignment:.leading,spacing:8) {
+                    SecureField("OpenAI API Key",text:$key)
+                    Button("保存密钥") { message=StoryKeychain.save(key) ? "已安全保存" : "密钥保存失败" }
+                    TextField("故事规划模型",text:$textModel)
+                    TextField("图片模型",text:$imageModel)
+                }.padding(8)
+            }
+            if key.isEmpty { Label("尚未设置 API Key，请展开 AI 服务设置。",systemImage:"exclamationmark.circle").foregroundStyle(.orange) }
+            Button("导入已有分镜计划",action:importPlan)
+        }.disabled(busy)
+    }
+    private var reviewPane: some View {
+        VStack(alignment:.leading,spacing:12) {
+            HStack {
+                Text("2. 确认故事分镜").font(.title2.bold())
+                Spacer()
+                Text("\(plan.count) 幕 · \(Int(plan.reduce(0.0){$0+$1.seconds})) 秒").foregroundStyle(.secondary)
+            }
+            Text("可以直接修改台词、画面和动作。确认后开始制作，不需要调整技术参数。").font(.caption).foregroundStyle(.secondary)
+            ForEach(plan.indices,id:\.self) { i in
+                ProductionEditableRow(number:i+1,shot:$plan[i],locked:generated[plan[i].id] != nil || busy)
+            }
+            Button("保存分镜计划",action:savePlan).disabled(busy)
+        }
+    }
+    private var productionPane: some View {
+        VStack(alignment:.leading,spacing:14) {
+            Text("3. 自动制作动画").font(.title2.bold())
+            ProgressView(value:Double(generated.count),total:Double(max(1,plan.count)))
+            Text("已完成 \(generated.count) / \(plan.count) 幕")
+            if !engineReady {
+                Label("本地引擎未配置完成。请展开下面的设置检查。",systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
+            }
+            GroupBox("本轮制作预算") {
+                VStack(alignment:.leading,spacing:8) {
+                    Stepper("最多图片请求：\(maxRequests) 次",value:$maxRequests,in:1...60)
+                    TextField("每次图片预估费用（美元，可选）",text:$perRequestCost)
+                    if let cost=Double(perRequestCost),cost.isFinite,cost>=0 { Text("图片预算约 $\(cost*Double(maxRequests),specifier:"%.2f")").font(.caption) }
+                    Text("流量预算：\(Int(trafficBudget)) MB（软限制）")
+                    Slider(value:$trafficBudget,in:10...1000,step:10)
+                }.padding(8).disabled(busy)
+            }
+            DisclosureGroup("本地引擎与高级设置") {
+                VStack(alignment:.leading,spacing:8) {
+                    TextField("RIFE 程序",text:$rife)
+                    TextField("RIFE 模型",text:$rifeModel)
+                    TextField("FFmpeg",text:$ffmpeg)
+                    Button("自动查找 FFmpeg") { ffmpeg=RIFEStudioEngine.locateFFmpeg() }
+                    Picker("刷牙用手",selection:$hand) { Text("右手").tag("right"); Text("左手").tag("left") }
+                }.padding(8).disabled(busy)
+            }
+            ForEach(Array(plan.enumerated()),id:\.element.id) { entry in
+                HStack(alignment:.top) {
+                    ProductionShotRow(number:entry.offset+1,shot:entry.element,scene:generated[entry.element.id])
+                    if activeShot == entry.element.id && busy { ProgressView().controlSize(.small) }
+                }
+            }
+            Text("本轮图片请求 \(calls)/\(maxRequests) · 已统计正文 \(Double(bytes)/1_000_000,specifier:"%.2f") MB").font(.caption)
+        }
+    }
+    private var statusPane: some View {
+        HStack(alignment:.top,spacing:10) {
+            if busy { ProgressView().controlSize(.small) }
+            VStack(alignment:.leading,spacing:5) {
+                Text(message).font(.callout).textSelection(.enabled)
+                if busy {
+                    TimelineView(.periodic(from:.now,by:1)) { context in
+                        Text("已运行 \(max(0,Int(context.date.timeIntervalSince(startedAt)))) 秒").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Spacer()
+            if busy { Button("取消当前任务") { task?.cancel(); message="正在取消…" } }
+        }.padding(12).frame(maxWidth:.infinity,alignment:.leading).background(Color.secondary.opacity(0.08)).cornerRadius(10)
+    }
+    private var footer: some View {
+        HStack {
+            Button("关闭") { task?.cancel(); dismiss() }
+            if stage>0 { Button("上一步") { stage-=1 }.disabled(busy) }
+            Spacer()
+            if stage==0 {
+                Button("AI 规划分镜") { showPlanConfirmation=true }.buttonStyle(.borderedProminent).disabled(busy || key.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || story.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+            } else if stage==1 {
+                Button("确认分镜，下一步") { stage=2 }.buttonStyle(.borderedProminent).disabled(busy || plan.isEmpty)
+            } else {
+                Button("开始制作 / 继续") { showProduceConfirmation=true }.buttonStyle(.borderedProminent).disabled(busy || plan.isEmpty || ordered.count==plan.count || key.isEmpty || !engineReady)
+                Button("完整预览",action:preview).disabled(busy || ordered.isEmpty)
+                Button("导入已完成分镜") { apply(ordered); dismiss() }.disabled(busy || ordered.isEmpty)
+            }
+        }
     }
 
     func pickReference() {
@@ -1891,7 +1999,7 @@ struct ProductionWorkbench: View {
     func installPlan(_ data:Data) throws {
         let decoded=try JSONDecoder().decode(ProductionPlan.self,from:data)
         guard (1...60).contains(decoded.shots.count),decoded.shots.allSatisfy({$0.seconds.isFinite && (2...20).contains($0.seconds) && !$0.visual.isEmpty}) else { throw RenderError(message:"分镜数量、内容或时长无效（1–60幕，每幕2–20秒）") }
-        plan=decoded.shots; generated=[:]
+        plan=decoded.shots; generated=[:]; stage=1; maxRequests=min(60,max(1,plan.count))
         message="已规划 \(plan.count) 幕，请确认后批量生成"
     }
     func importPlan() {
@@ -1905,9 +2013,8 @@ struct ProductionWorkbench: View {
     }
     func makePlan() {
         let k=key,m=textModel,storyText=story,n=desired,c=character
-        let alert=NSAlert(); alert.messageText="调用 AI 规划分镜？"; alert.informativeText="一次 Responses 请求，另行计费。"; alert.addButton(withTitle:"规划"); alert.addButton(withTitle:"取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        busy=true; message="正在规划双语分镜…"
+        guard !busy else { return }
+        startedAt=Date(); busy=true; message="正在连接 OpenAI，规划双语分镜…"
         task=Task {
             defer { busy=false }
             do {
@@ -1918,17 +2025,17 @@ struct ProductionWorkbench: View {
     }
     func produce() {
         let limit=maxRequests, budget=trafficBudget*1_000_000
-        let alert=NSAlert(); alert.messageText="批量生成动画？"; alert.informativeText="本轮最多 \(limit) 次付费出图请求；缓存命中不重复收费。完成后可导入分镜。"; alert.addButton(withTitle:"开始"); alert.addButton(withTitle:"取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard !busy else { return }
         guard FileManager.default.isExecutableFile(atPath:rife),FileManager.default.isExecutableFile(atPath:ffmpeg),FileManager.default.fileExists(atPath:URL(fileURLWithPath:rife).deletingLastPathComponent().appendingPathComponent(rifeModel).path) else { message="请先配置可用的 RIFE、模型与 FFmpeg"; return }
         let snapshot=plan,k=key,m=imageModel,c=character,sty=style,fmt=format,q=compression,ref=reference,rb=rife,rm=rifeModel,ff=ffmpeg,selectedHand=hand
-        calls=0; bytes=0; busy=true
+        calls=0; bytes=0; startedAt=Date(); busy=true; message="正在准备动画制作…"
         task=Task {
-            defer { busy=false }
+            defer { busy=false; activeShot=nil }
             do {
                 for shot in snapshot {
                     try Task.checkCancellation()
                     if generated[shot.id] != nil { continue }
+                    activeShot=shot.id
                     let beats=MotionBeatPlanner.beats(action:shot.action,count:6,partner:"",loop:false)
                     let prompt="Create one 3-column 2-row contact sheet of six full sequential images, equal dimensions, no gutters. Characters: \(c). Style: \(sty). Scene: \(shot.visual). Action: \(shot.action). \(MotionContinuity.rules(action:shot.action,hand:selectedHand,amplitude:"small")). Timing: \(beats.joined(separator:"; ")). Fixed camera, lighting, background, consistent props. Each cell a complete scene."
                     let cacheKey=ProductionCache.key("v1|\(m)|\(fmt)|\(q)|\(rm)|\(shot.seconds)|"+prompt,reference:ref)
@@ -1963,7 +2070,7 @@ struct ProductionWorkbench: View {
     func preview() {
         cleanMovie()
         let scenes=ordered, url=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".mp4")
-        busy=true; message="正在合成完整预览…"
+        startedAt=Date(); busy=true; message="正在合成完整预览…"
         task=Task.detached {
             do {
                 try await Renderer.run(scenes,voice:"Samantha",speech:true,output:url) { _ in }
@@ -2141,5 +2248,35 @@ struct BloomAssetsPane: View {
             }
             reload(); message = "已导入角色素材"
         } catch { message = error.localizedDescription }
+    }
+}
+
+
+private struct ProductionEditableRow: View {
+    let number:Int
+    @Binding var shot:ProductionShot
+    let locked:Bool
+    @State private var expanded=false
+    var body:some View {
+        VStack(alignment:.leading,spacing:10) {
+            HStack {
+                Text(String(format:"%02d",number)).font(.title2.bold()).foregroundStyle(.pink).frame(width:42)
+                TextField("分镜标题",text:$shot.title).font(.headline)
+                Spacer()
+                Text("\(shot.seconds,specifier:"%.1f") 秒").foregroundStyle(.secondary)
+            }
+            TextField("英文台词",text:$shot.english)
+            TextField("中文字幕",text:$shot.chinese)
+            DisclosureGroup("画面与动作",isExpanded:$expanded) {
+                VStack(alignment:.leading,spacing:8) {
+                    Text("画面").font(.caption)
+                    TextEditor(text:$shot.visual).frame(height:60)
+                    Text("动作").font(.caption)
+                    TextEditor(text:$shot.action).frame(height:60)
+                    Slider(value:$shot.seconds,in:2...20,step:0.5)
+                }
+            }
+            if locked { Text("已完成的分镜暂不修改，请重新规划后再制作。").font(.caption).foregroundStyle(.secondary) }
+        }.padding(14).background(Color.secondary.opacity(0.07)).cornerRadius(12).disabled(locked)
     }
 }
